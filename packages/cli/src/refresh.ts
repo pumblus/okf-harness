@@ -1,4 +1,6 @@
-import { type AgentAdapter, executableExistsOnPath, pathApiFor } from "@okf-harness/agent-pack";
+import path from "node:path";
+
+import { type AgentAdapter, findExecutable, pathApiFor } from "@okf-harness/agent-pack";
 
 export type WorkspaceRefreshHint = {
   agentClient: AgentAdapter;
@@ -49,7 +51,15 @@ export async function createWorkspaceRefreshHint(
   const env = options.env ?? process.env;
   const profile = refreshProfiles[options.agentClient];
   const workspacePath = pathApiFor(runtimePlatform).resolve(options.workspaceRoot);
-  const executableOnPath = options.executableOnPath ?? executableExistsOnPath;
+  const executableOnPath =
+    options.executableOnPath ??
+    (async (executable, context) => {
+      // Split PATH with the simulated platform's delimiter, then rejoin with
+      // the host delimiter that findExecutable splits on; joins stay host-side.
+      const simulatedDelimiter = context.runtimePlatform === "win32" ? ";" : ":";
+      const pathValue = (context.env.PATH ?? "").split(simulatedDelimiter).join(path.delimiter);
+      return (await findExecutable(executable, { ...context.env, PATH: pathValue })) !== undefined;
+    });
   const executableAvailable = await executableOnPath(profile.executable, {
     runtimePlatform,
     env,

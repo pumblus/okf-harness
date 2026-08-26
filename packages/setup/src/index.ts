@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import {
   commandErrorDetails,
   commandExitCode,
@@ -47,12 +47,10 @@ export type SetupIo = {
   readLine?: (prompt: string) => Promise<string>;
 };
 
-export type SetupCommandResult = {
-  stdout: string;
-  stderr: string;
-  exitCode?: number;
-};
+export type SetupCommandResult = Awaited<ReturnType<ProbeRunner>>;
 
+// Same shape as ProbeRunner except `env` is required: setup never inherits the
+// ambient environment silently, every caller passes the env it resolved.
 export type RunSetupCommand = (
   command: string,
   args: string[],
@@ -1003,6 +1001,9 @@ function parseCommandArgs(args: string[]): ParsedCommandArgs {
   return "error" in parsed ? parsed : { kind: "setup", args: parsed };
 }
 
+// Hand-rolled because this parser stops at the first positional and passes the
+// rest through untouched (`launch check --json` needs no `--`). node:util
+// parseArgs has no passthrough mode, so it cannot express this.
 function parseRuntimeLauncherArgs(args: string[]): RuntimeLauncherArgs | { error: string } {
   let workspaceRoot: string | undefined;
 
@@ -1039,60 +1040,42 @@ function parseRuntimeLauncherArgs(args: string[]): RuntimeLauncherArgs | { error
 }
 
 function parseSetupArgs(args: string[]): SetupArgs | { error: string } {
-  const parsed: SetupArgs = {
-    cleanupOnly: false,
-    dryRun: false,
-    verifyRemote: false,
-    yes: false,
-    selection: { kind: "default" },
+  let values: {
+    "dry-run"?: boolean;
+    "runtime-only"?: boolean;
+    "verify-remote"?: boolean;
+    yes?: boolean;
+    agents?: string;
   };
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === undefined) {
-      continue;
-    }
-    if (arg === "--dry-run") {
-      parsed.dryRun = true;
-      continue;
-    }
-    if (arg === "--runtime-only") {
-      parsed.cleanupOnly = true;
-      continue;
-    }
-    if (arg === "--verify-remote") {
-      parsed.verifyRemote = true;
-      continue;
-    }
-    if (arg === "--yes") {
-      parsed.yes = true;
-      continue;
-    }
-    if (arg === "--agents") {
-      const value = args[index + 1];
-      if (value === undefined) {
-        return { error: "--agents requires a value." };
-      }
-      const selection = parseAgentSelection(value);
-      if (selection === undefined) {
-        return { error: invalidAgentsMessage };
-      }
-      parsed.selection = selection;
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("--agents=")) {
-      const selection = parseAgentSelection(arg.slice("--agents=".length));
-      if (selection === undefined) {
-        return { error: invalidAgentsMessage };
-      }
-      parsed.selection = selection;
-      continue;
-    }
-    return { error: `Unknown setup option: ${arg}` };
+  try {
+    ({ values } = parseArgs({
+      args,
+      allowPositionals: false,
+      options: {
+        "dry-run": { type: "boolean" },
+        "runtime-only": { type: "boolean" },
+        "verify-remote": { type: "boolean" },
+        yes: { type: "boolean" },
+        agents: { type: "string" },
+      },
+    }));
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Invalid setup options." };
   }
 
-  return parsed;
+  const selection =
+    values.agents === undefined ? { kind: "default" as const } : parseAgentSelection(values.agents);
+  if (selection === undefined) {
+    return { error: invalidAgentsMessage };
+  }
+
+  return {
+    cleanupOnly: values["runtime-only"] === true,
+    dryRun: values["dry-run"] === true,
+    verifyRemote: values["verify-remote"] === true,
+    yes: values.yes === true,
+    selection,
+  };
 }
 
 function parseAgentSelection(input: string): AgentSelection | undefined {

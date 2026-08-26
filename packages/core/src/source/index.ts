@@ -3,8 +3,13 @@ import type { Stats } from "node:fs";
 import { access, appendFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/index.js";
-import { safeResolveWorkspacePath, toPosixPath, WorkspacePathError } from "../paths/index.js";
-import { errorCode, isSourceId, readJsonlRows } from "./jsonl.js";
+import {
+  errorCode,
+  safeResolveWorkspacePath,
+  toPosixPath,
+  WorkspacePathError,
+} from "../paths/index.js";
+import { isSourceId, readJsonlRows } from "./jsonl.js";
 import { safeSlug, titleFromFilename, titleFromUrl } from "./metadata.js";
 
 export const MANIFEST_INVALID = "MANIFEST_INVALID" as const;

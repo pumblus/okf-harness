@@ -22,7 +22,6 @@ export {
   commandStdout,
   detectGlobalPackageVersion,
   detectShadowingGlobalInstalls,
-  executableExistsOnPath,
   findExecutable,
   nodeErrorCode,
   pathApiFor,
@@ -35,7 +34,6 @@ export type {
   NativeInstallCommand,
   NativeIntegrationId,
   NativeIntegrationProfile,
-  ShadowingGlobalInstallProfile,
 } from "./integrations.js";
 export {
   collectShadowingGlobalInstalls,
@@ -43,7 +41,6 @@ export {
   nativeIntegrationProfile,
   parseGlobalPackageVersion,
   shadowingGlobalInstallCleanupCommand,
-  shadowingGlobalInstallProfiles,
   supportedNativeIntegrationProfiles,
 } from "./integrations.js";
 export type {
@@ -58,6 +55,7 @@ export { verifyNativeIntegration } from "./verification.js";
 import { findExecutable } from "./host-probe.js";
 import type {
   AgentAdapter,
+  AgentInstallTarget,
   BootstrapAgent,
   BootstrapDistribution,
   BootstrapRenderProfile,
@@ -69,7 +67,6 @@ import {
   bootstrapAgents,
   bootstrapDistributionProfile,
   bootstrapReferenceTemplatePaths,
-  hostSkillName,
   oldWorkflowSkillNames,
   referenceTemplatePaths,
   skillDescription,
@@ -83,9 +80,9 @@ export const packageInfo = {
 
 export type PackageInfo = typeof packageInfo;
 
-export type AgentInstallTarget = AgentAdapter | "all";
 export type {
   AgentAdapter,
+  AgentInstallTarget,
   BootstrapAgent,
   BootstrapDistribution,
   BootstrapRenderProfile,
@@ -1093,11 +1090,11 @@ function renderHostSkillFiles(
 ): RenderedAgentFile[] {
   return [
     {
-      path: `skills/${hostSkillName}/SKILL.md`,
+      path: `skills/${skillName}/SKILL.md`,
       contents: renderHostSkill(distribution, version),
     },
     ...bootstrapReferenceTemplatePaths.map((templatePath) => ({
-      path: `skills/${hostSkillName}/references/${templatePath}`,
+      path: `skills/${skillName}/references/${templatePath}`,
       contents: renderHostTemplate(`references/${templatePath}`, distribution, version),
     })),
   ];
@@ -1110,7 +1107,7 @@ function renderHostSkill(distribution: BootstrapDistribution, version: string): 
       ? `  okf-harness-distribution: "portable"`
       : `  okf-harness-agent: "${distribution}"`;
   return `---
-name: ${hostSkillName}
+name: ${skillName}
 description: ${profile.description}
 license: Apache-2.0
 compatibility: ${profile.compatibility}
@@ -1173,12 +1170,12 @@ function bootstrapTarget(options: BootstrapAgentOptions): BootstrapTarget {
     options.env ?? process.env,
   );
   const skillsDirectory = path.join(targetDirectory, "skills");
-  const skillDirectory = path.join(skillsDirectory, hostSkillName);
+  const skillDirectory = path.join(skillsDirectory, skillName);
   return {
     agent: options.agent,
     targetDirectory,
     skillsDirectory,
-    skillName: hostSkillName,
+    skillName: skillName,
     skillDirectory,
     skillPath: path.join(skillDirectory, "SKILL.md"),
     expectedVersion: packageVersion.version,
@@ -1274,11 +1271,11 @@ function bootstrapNextSteps(state: BootstrapStatusState, agent: BootstrapAgent):
   const profile = bootstrapAgentProfiles[agent];
   if (state === "installed") {
     return [
-      `Use ${profile.routePrefix}${hostSkillName} from ${profile.label} for OKF Harness setup and workspace maintenance.`,
+      `Use ${profile.routePrefix}${skillName} from ${profile.label} for OKF Harness setup and workspace maintenance.`,
     ];
   }
   if (state === "unmanaged-conflict") {
-    return [`Review the existing ${hostSkillName} host skill before installing or uninstalling.`];
+    return [`Review the existing ${skillName} host skill before installing or uninstalling.`];
   }
   if (state === "unwritable-target") {
     return [

@@ -21,26 +21,17 @@ export type NativeIntegrationProfile = {
   verification: NativeIntegrationVerificationDefinition;
 };
 
-export type ShadowingGlobalInstallProfile =
-  | {
-      id: "runtime";
-      label: "Global okfh runtime";
-      executable: "okfh";
-    }
-  | {
-      id: "bootstrap";
-      label: "Global bootstrap package";
-      packageName: "@pumblus/okf-harness";
-    };
+export const shadowingRuntimeProfile = {
+  id: "runtime",
+  label: "Global okfh runtime",
+  executable: "okfh",
+} as const;
 
-export const shadowingGlobalInstallProfiles = [
-  { id: "runtime", label: "Global okfh runtime", executable: "okfh" },
-  {
-    id: "bootstrap",
-    label: "Global bootstrap package",
-    packageName: "@pumblus/okf-harness",
-  },
-] as const satisfies readonly ShadowingGlobalInstallProfile[];
+export const shadowingBootstrapProfile = {
+  id: "bootstrap",
+  label: "Global bootstrap package",
+  packageName: "@pumblus/okf-harness",
+} as const;
 
 export const shadowingGlobalInstallCleanupCommand: NativeInstallCommand = {
   command: "npm",
@@ -68,29 +59,21 @@ export function collectShadowingGlobalInstalls(options: {
   executablePath?: string;
   bootstrapVersion?: string;
 }): DetectedShadowingGlobalInstall[] {
-  const runtimeProfile = shadowingGlobalInstallProfiles[0];
-  const bootstrapProfile = shadowingGlobalInstallProfiles[1];
-  return [
-    ...(options.executablePath === undefined
-      ? []
-      : [
-          {
-            id: runtimeProfile.id,
-            label: runtimeProfile.label,
-            executablePath: options.executablePath,
-          } as const,
-        ]),
-    ...(options.bootstrapVersion === undefined
-      ? []
-      : [
-          {
-            id: bootstrapProfile.id,
-            label: bootstrapProfile.label,
-            packageName: bootstrapProfile.packageName,
-            version: options.bootstrapVersion,
-          } as const,
-        ]),
-  ];
+  const { id: runtimeId, label: runtimeLabel } = shadowingRuntimeProfile;
+  const { id: bootstrapId, label: bootstrapLabel, packageName } = shadowingBootstrapProfile;
+  const installs: DetectedShadowingGlobalInstall[] = [];
+  if (options.executablePath !== undefined) {
+    installs.push({ id: runtimeId, label: runtimeLabel, executablePath: options.executablePath });
+  }
+  if (options.bootstrapVersion !== undefined) {
+    installs.push({
+      id: bootstrapId,
+      label: bootstrapLabel,
+      packageName,
+      version: options.bootstrapVersion,
+    });
+  }
+  return installs;
 }
 
 export function parseGlobalPackageVersion(stdout: string, packageName: string): string | undefined {

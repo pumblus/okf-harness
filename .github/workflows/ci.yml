@@ -28,5 +28,5 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test
-      - run: pnpm site:check
+      - run: pnpm site:build
       - run: pnpm smoke:tarball

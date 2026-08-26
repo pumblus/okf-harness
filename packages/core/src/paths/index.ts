@@ -115,7 +115,8 @@ async function isSymbolicLink(filePath: string): Promise<boolean> {
   }
 }
 
-function errorCode(error: unknown): string | undefined {
+/** Reads a string error code such as `ENOENT` from a thrown error. */
+export function errorCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) {
     return undefined;
   }

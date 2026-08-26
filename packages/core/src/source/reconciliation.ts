@@ -1,6 +1,7 @@
 import { appendFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/index.js";
+import { errorCode } from "../paths/index.js";
 import {
   MANIFEST_INVALID,
   readSourceManifest,
@@ -8,7 +9,7 @@ import {
   SourceManagementError,
   type SourceManifestEntry,
 } from "./index.js";
-import { errorCode, isSourceId, type JsonlRow, readJsonlRows } from "./jsonl.js";
+import { isSourceId, type JsonlRow, readJsonlRows } from "./jsonl.js";
 
 export const RECONCILIATION_EDGE_UNKNOWN = "RECONCILIATION_EDGE_UNKNOWN" as const;
 export const RECONCILIATION_LEDGER_INVALID = "RECONCILIATION_LEDGER_INVALID" as const;

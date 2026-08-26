@@ -1,4 +1,4 @@
-import matter from "gray-matter";
+import { parse as parseYaml } from "yaml";
 
 export type MarkdownFrontmatter =
   | {
@@ -20,6 +20,11 @@ export type MarkdownFrontmatter =
       message: string;
     };
 
+// A closing fence is any line starting with `---`, and whatever follows it on
+// that line belongs to the body. An unterminated fence parses the remainder as
+// the block with an empty body.
+const closingFence = /^---/m;
+
 export function parseMarkdownFrontmatter(markdown: string): MarkdownFrontmatter {
   if (!markdown.startsWith("---\n") && !markdown.startsWith("---\r\n")) {
     return {
@@ -30,13 +35,22 @@ export function parseMarkdownFrontmatter(markdown: string): MarkdownFrontmatter 
     };
   }
 
+  const afterOpen = markdown.indexOf("\n") + 1;
+  const close = closingFence.exec(markdown.slice(afterOpen));
+  const block =
+    close === null ? markdown.slice(afterOpen) : markdown.slice(afterOpen, afterOpen + close.index);
+  const body =
+    close === null
+      ? ""
+      : markdown.slice(afterOpen + close.index + close[0].length).replace(/^\r?\n/, "");
+
   try {
-    const parsed = matter(markdown);
+    const data = parseYaml(block) as unknown;
     return {
       ok: true,
       hasFrontmatter: true,
-      data: parsed.data as Record<string, unknown>,
-      body: parsed.content,
+      data: typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {},
+      body,
     };
   } catch (error) {
     return {

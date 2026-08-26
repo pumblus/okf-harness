@@ -1,4 +1,8 @@
-import { readWorkspaceSnapshot, type WorkspaceSnapshot } from "../lineage/index.js";
+import {
+  REFERENCE_SOURCE_MISSING,
+  readWorkspaceSnapshot,
+  type WorkspaceSnapshot,
+} from "../lineage/index.js";
 import {
   BROKEN_LINK,
   type LintIssue,
@@ -7,7 +11,6 @@ import {
   OKF_INVALID_FRONTMATTER,
   OKF_MISSING_FRONTMATTER,
   OKF_MISSING_TYPE,
-  REFERENCE_SOURCE_MISSING,
   RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
   SOURCE_HASH_DRIFT,
   SOURCE_MISSING,

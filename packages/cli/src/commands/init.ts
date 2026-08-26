@@ -2,6 +2,7 @@ import { mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { type InstallAgentAdaptersResult, installAgentAdapters } from "@okf-harness/agent-pack";
 import {
+  errorCode,
   type InitWorkspaceResult,
   initializeRecovery,
   initWorkspace,
@@ -172,7 +173,7 @@ async function pathExists(filePath: string): Promise<boolean> {
     await stat(filePath);
     return true;
   } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
+    if (errorCode(error) === "ENOENT") {
       return false;
     }
     throw error;

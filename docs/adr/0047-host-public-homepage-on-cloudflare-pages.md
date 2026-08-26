@@ -4,7 +4,7 @@ The first OKF Harness public homepage should be a static HTML page served by Clo
 
 ## Rollout checklist
 
-1. Run `pnpm site:check` and deploy `site/dist` from the checked commit to a Cloudflare Pages preview.
+1. Run `pnpm site:build` (which regenerates `site/dist/_redirects` from the contract list) and deploy `site/dist` from the checked commit to a Cloudflare Pages preview.
 2. Before binding `okf-harness.dev`, verify the preview root serves the homepage and these routes keep their redirect contract: `/install.sh`, `/install.ps1`, `/docs`, `/docs/*`, `/llms.txt`, and `/llms-full.txt`.
 3. Before binding production, manually check mobile and desktop widths for horizontal overflow, placeholder text, fake assets, and pricing language.
 4. Bind the production domain only after preview verification passes.

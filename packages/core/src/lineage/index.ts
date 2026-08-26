@@ -5,7 +5,6 @@ import {
   type WorkspaceConfig,
   WorkspaceConfigError,
 } from "../config/index.js";
-import { REFERENCE_SOURCE_MISSING } from "../lint/codes.js";
 import {
   ConceptScanError,
   type OkfConcept,
@@ -13,6 +12,8 @@ import {
   SCAN_FAILED,
   scanConcepts,
 } from "../okf/concepts.js";
+
+import { errorCode } from "../paths/index.js";
 import {
   MANIFEST_INVALID,
   readSourceManifest,
@@ -29,6 +30,9 @@ import {
   readReconciliationLedger,
   reconciliationLedgerPath,
 } from "../source/reconciliation.js";
+
+/** Declared here because this module raises the issue; lint re-exports it. */
+export const REFERENCE_SOURCE_MISSING = "REFERENCE_SOURCE_MISSING" as const;
 
 export type ReferenceSourceLink = {
   sourceId: string;
@@ -299,13 +303,8 @@ function safeLedgerPath(config: WorkspaceConfig): string {
 }
 
 function reconciliationErrorCode(error: unknown): string {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    if (typeof code === "string" && code.startsWith("RECONCILIATION_")) {
-      return code;
-    }
-  }
-  return RECONCILIATION_LEDGER_INVALID;
+  const code = errorCode(error);
+  return code?.startsWith("RECONCILIATION_") === true ? code : RECONCILIATION_LEDGER_INVALID;
 }
 
 function frontmatterSourceId(frontmatter: Record<string, unknown>): string | undefined {

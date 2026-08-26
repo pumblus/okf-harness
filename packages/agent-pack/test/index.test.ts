@@ -21,7 +21,6 @@ import {
   renderBootstrapAgent,
   renderPortableAgent,
   shadowingGlobalInstallCleanupCommand,
-  shadowingGlobalInstallProfiles,
   supportedNativeIntegrationProfiles,
 } from "../src/index.js";
 import {
@@ -30,7 +29,6 @@ import {
   bootstrapAgentProfiles,
   bootstrapAgents,
   bootstrapReferenceTemplatePaths,
-  hostSkillName,
   referenceTemplatePaths,
   skillName,
 } from "../src/profiles.js";
@@ -87,10 +85,6 @@ describe("@okf-harness/agent-pack", () => {
   });
 
   it("defines shadowing global installs and their one cleanup command", () => {
-    expect(shadowingGlobalInstallProfiles.map((profile) => profile.id)).toEqual([
-      "runtime",
-      "bootstrap",
-    ]);
     expect(shadowingGlobalInstallCleanupCommand).toEqual({
       command: "npm",
       args: ["uninstall", "-g", "@okf-harness/cli", "@pumblus/okf-harness"],
@@ -813,12 +807,12 @@ function expectBootstrapAgentContract(agent: (typeof bootstrapAgents)[number]): 
   const profile = bootstrapAgentProfiles[agent];
   const rendered = renderBootstrapAgent({ agent });
   const paths = new Set(rendered.files.map((file) => file.path));
-  const skillPath = `skills/${hostSkillName}/SKILL.md`;
+  const skillPath = `skills/${skillName}/SKILL.md`;
 
   expect(rendered.distribution).toBe(agent);
   expect(paths.has(skillPath)).toBe(true);
   const skill = fileContents(rendered.files, skillPath);
-  expect(skill).toContain(`name: ${hostSkillName}`);
+  expect(skill).toContain(`name: ${skillName}`);
   expect(skill).toMatch(/^description: .+Use when .+Do not use .+$/m);
   expect(skill).toContain(profile.label);
   expect(skill).toContain('okf-harness-managed: "true"');
@@ -826,7 +820,7 @@ function expectBootstrapAgentContract(agent: (typeof bootstrapAgents)[number]): 
   expect(skill).toContain(`okf-harness-agent: "${agent}"`);
 
   for (const templatePath of bootstrapReferenceTemplatePaths) {
-    const referencePath = `skills/${hostSkillName}/references/${templatePath}`;
+    const referencePath = `skills/${skillName}/references/${templatePath}`;
     expect(paths.has(referencePath)).toBe(true);
     expect(skill).toContain(`references/${templatePath}`);
     const reference = fileContents(rendered.files, referencePath);
@@ -837,8 +831,8 @@ function expectBootstrapAgentContract(agent: (typeof bootstrapAgents)[number]): 
     expect(reference).toContain("## Completion Condition");
   }
 
-  const setup = fileContents(rendered.files, `skills/${hostSkillName}/references/setup.md`);
-  const repair = fileContents(rendered.files, `skills/${hostSkillName}/references/repair.md`);
+  const setup = fileContents(rendered.files, `skills/${skillName}/references/setup.md`);
+  const repair = fileContents(rendered.files, `skills/${skillName}/references/repair.md`);
   expect(setup).toContain(`${profile.routePrefix}${skillName}`);
   expect(setup).toContain(`--agents ${agent}`);
   expect(setup).not.toContain("--agents all");

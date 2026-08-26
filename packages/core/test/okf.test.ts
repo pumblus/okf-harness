@@ -30,6 +30,41 @@ describe("OKF markdown parsing", () => {
     });
   });
 
+  it("pins the fence edge cases of the hand-rolled splitter", () => {
+    // Unterminated fence: the block still parses and the body stays empty.
+    expect(parseMarkdownFrontmatter("---\ntype: Topic")).toMatchObject({
+      ok: true,
+      data: { type: "Topic" },
+      body: "",
+    });
+    // Any line starting with --- closes the block; the regex eats only "---",
+    // so a fourth dash or trailing text lands at the start of the body.
+    expect(parseMarkdownFrontmatter("---\ntype: Topic\n---- extra\nbody")).toMatchObject({
+      ok: true,
+      body: "- extra\nbody",
+    });
+    // A non-object YAML document degrades to empty metadata.
+    expect(parseMarkdownFrontmatter("---\n42\n")).toMatchObject({ ok: true, data: {} });
+    // CRLF files open and close fences correctly.
+    expect(parseMarkdownFrontmatter("---\r\ntype: Topic\r\n---\r\n# Body\r\n")).toMatchObject({
+      ok: true,
+      data: { type: "Topic" },
+      body: "# Body\r\n",
+    });
+  });
+
+  it("pins the YAML core-schema coercions of the yaml package", () => {
+    // Deliberate dialect change vs gray-matter (js-yaml 3 / YAML 1.1): yes/no/on/off
+    // stay strings, leading-zero numbers coerce like decimal literals, dates stay strings.
+    expect(
+      parseMarkdownFrontmatter("---\nenabled: true\nlegacy: yes\nstamp: 2024-01-01\n---\n# Body\n"),
+    ).toMatchObject({
+      ok: true,
+      data: { enabled: true, legacy: "yes", stamp: "2024-01-01" },
+      body: "# Body\n",
+    });
+  });
+
   it("describes OKF document metadata and body without changing the bundle shape", () => {
     const markdown =
       '---\ntype: Topic\ntitle: Example\ndescription: Test page\ntags: [okf]\ntimestamp: "2026-06-15T12:00:00Z"\n---\n# Body\n';

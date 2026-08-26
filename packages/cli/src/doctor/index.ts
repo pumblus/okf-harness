@@ -9,6 +9,7 @@ import {
   findExecutable,
   type NativeIntegrationVerificationResult,
   nodeErrorCode,
+  type ProbeRunner,
   probeCommands,
   readBootstrapAgentStatus,
   renderAgentAdapter,
@@ -83,15 +84,7 @@ export type RunDoctorOptions = {
   readBootstrapStatus?: ReadBootstrapStatus | undefined;
 };
 
-export type RunExecutable = (
-  executable: string,
-  args: string[],
-  options: {
-    cwd?: string | undefined;
-    env?: NodeJS.ProcessEnv | undefined;
-    shell?: boolean | undefined;
-  },
-) => Promise<{ stdout: string; stderr: string }>;
+export type RunExecutable = ProbeRunner;
 
 type ReadBootstrapStatus = typeof readBootstrapAgentStatus;
 

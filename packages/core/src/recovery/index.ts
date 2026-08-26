@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { loadWorkspaceConfig } from "../config/index.js";
+import { errorCode } from "../paths/index.js";
 
 export type Completion = {
   id: string;
@@ -230,12 +231,4 @@ function recoveryEnvironment(timestamp?: string): NodeJS.ProcessEnv {
     env.GIT_COMMITTER_DATE = timestamp;
   }
   return env;
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code : undefined;
 }

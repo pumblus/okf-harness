@@ -5,7 +5,7 @@ import { type CheckResult, runCheckPipeline } from "../check/index.js";
 import type { WorkspaceConfig } from "../config/index.js";
 import { readWorkspaceSnapshot } from "../lineage/index.js";
 import { type LintResult, lintWorkspace } from "../lint/index.js";
-import { toPosixRelativePath } from "../paths/index.js";
+import { errorCode, toPosixRelativePath } from "../paths/index.js";
 import { harnessRuntimeVersion } from "../version.js";
 
 export type WorkspaceWarning = {
@@ -389,13 +389,4 @@ function titleCase(input: string): string {
     .split("-")
     .map((word) => `${word.slice(0, 1).toUpperCase()}${word.slice(1)}`)
     .join(" ");
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code : undefined;
 }

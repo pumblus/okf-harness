@@ -8,7 +8,8 @@ import {
   isShadowingOkfhExecutable,
   type NativeInstallCommand,
   parseGlobalPackageVersion,
-  shadowingGlobalInstallProfiles,
+  shadowingBootstrapProfile,
+  shadowingRuntimeProfile,
 } from "./integrations.js";
 import type { NativeIntegrationProbeResult } from "./verification.js";
 
@@ -33,37 +34,9 @@ export async function findExecutable(
   env: NodeJS.ProcessEnv,
   accept: (executablePath: string) => boolean = () => true,
 ): Promise<string | undefined> {
-  return findExecutableOn(command, env, path.delimiter, accept);
-}
-
-/**
- * Async boolean form of {@link findExecutable} for the refresh guidance path,
- * which answers the same question against an explicit runtime platform.
- *
- * The PATH entries are split by the simulated platform's delimiter, but
- * candidate paths are joined with the host path API: the directories being
- * probed live on the running host's filesystem, so only host separators can
- * resolve them. On a real platform the two always agree.
- */
-export async function executableExistsOnPath(
-  executable: string,
-  context: { env: NodeJS.ProcessEnv; runtimePlatform: NodeJS.Platform | string },
-): Promise<boolean> {
-  const delimiter = context.runtimePlatform === "win32" ? ";" : ":";
-  return (await findExecutableOn(executable, context.env, delimiter)) !== undefined;
-}
-
-async function findExecutableOn(
-  command: string,
-  env: NodeJS.ProcessEnv,
-  pathDelimiter: string,
-  accept: (executablePath: string) => boolean = () => true,
-): Promise<string | undefined> {
   const pathValue = env.PATH ?? "";
-  for (const directory of pathValue.split(pathDelimiter).filter((entry) => entry.length > 0)) {
+  for (const directory of pathValue.split(path.delimiter).filter((entry) => entry.length > 0)) {
     for (const candidate of executableCandidates(command, env)) {
-      // Join with the host path API: the directory came from this host's PATH
-      // (or a simulated one) but must resolve to a file on this host.
       const candidatePath = path.join(directory, candidate);
       if ((await isExecutableFile(candidatePath)) && accept(candidatePath)) {
         return candidatePath;
@@ -195,11 +168,9 @@ type HostProbeShadowingOptions = {
 export async function detectShadowingGlobalInstalls(
   options: HostProbeShadowingOptions,
 ): Promise<DetectedShadowingGlobalInstall[]> {
-  const runtimeProfile = shadowingGlobalInstallProfiles[0];
-  const bootstrapProfile = shadowingGlobalInstallProfiles[1];
   const [executablePath, bootstrapVersion] = await Promise.all([
-    findExecutable(runtimeProfile.executable, options.env, isShadowingOkfhExecutable),
-    detectGlobalPackageVersion(bootstrapProfile.packageName, options),
+    findExecutable(shadowingRuntimeProfile.executable, options.env, isShadowingOkfhExecutable),
+    detectGlobalPackageVersion(shadowingBootstrapProfile.packageName, options),
   ]);
 
   return collectShadowingGlobalInstalls({

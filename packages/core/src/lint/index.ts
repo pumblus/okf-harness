@@ -2,16 +2,18 @@ import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { readWorkspaceSnapshot, toErrorIssue, type WorkspaceSnapshot } from "../lineage/index.js";
+import {
+  REFERENCE_SOURCE_MISSING,
+  readWorkspaceSnapshot,
+  toErrorIssue,
+  type WorkspaceSnapshot,
+} from "../lineage/index.js";
 import type { OkfMarkdownFile } from "../okf/concepts.js";
 import { okfDocumentView } from "../okf/document.js";
 import { parseMarkdownLinks, resolveOkfLinkTarget } from "../okf/links.js";
+import { errorCode } from "../paths/index.js";
 import { MANIFEST_INVALID, type SourceManifestEntry } from "../source/index.js";
 import type { ReconciliationEdge } from "../source/reconciliation.js";
-import { REFERENCE_SOURCE_MISSING } from "./codes.js";
-
-export type { ReferenceSourceLink } from "../lineage/index.js";
-export { REFERENCE_SOURCE_MISSING };
 
 export type LintSeverity = "error" | "warning" | "info";
 
@@ -317,13 +319,4 @@ function indexMentionedConceptIds(files: OkfMarkdownFile[]): Set<string> {
     }
   }
   return indexed;
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code : undefined;
 }

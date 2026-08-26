@@ -4,13 +4,14 @@ export const agentAdapters = ["claude", "codex"] as const;
 export type AgentAdapter = (typeof agentAdapters)[number];
 export type AgentInstallTarget = AgentAdapter | "all";
 
+// Same set as `agentAdapters`, ordered as the bootstrap and doctor surfaces
+// report it. The order is the contract, so the two lists stay separate.
 export const bootstrapAgents = ["codex", "claude"] as const;
 export type BootstrapAgent = (typeof bootstrapAgents)[number];
 
 export type BootstrapDistribution = BootstrapAgent | "portable";
 
 export const skillName = "okf-harness";
-export const hostSkillName = skillName;
 export const skillDescription =
   "One Door workflow for OKF Harness workspaces. Use when the user asks to set up, check, ingest into, reconcile revisions in, answer from, or graph an OKF Harness workspace. Do not use for generic Markdown editing, ordinary repository maintenance, knowledge-base tasks outside an OKF Harness workspace, repository dependency graphs, old workflow-specific skill names, or an `okfh query` command.";
 
@@ -86,6 +87,38 @@ export type BootstrapAgentProfile = BootstrapRenderProfile & {
 const codexIntegration = nativeIntegrationProfile("codex");
 const claudeIntegration = nativeIntegrationProfile("claude");
 
+/**
+ * Host wording derived from what actually differs between hosts: the display
+ * label, the skill route prefix, the `--agents` id, and the noun a host uses
+ * for one conversation. Every other bootstrap string was the same sentence with
+ * the label swapped in, so it is generated here instead of transcribed twice.
+ */
+function hostRenderProfile(options: {
+  label: string;
+  routePrefix: string;
+  agentsTarget: BootstrapAgent;
+  sessionNoun: string;
+}): BootstrapRenderProfile {
+  const { label, routePrefix, agentsTarget, sessionNoun } = options;
+  return {
+    compatibility: `Designed for ${label} with local shell and npx access. The Harness runtime is resolved through the launcher.`,
+    description: `Unified OKF Harness entrypoint for ${label}. Use when the user asks to create, find, select, repair, check, ingest into, reconcile, answer from, or graph an OKF Harness workspace. Do not use for generic Markdown editing, repository maintenance, repository dependency graphs, or non-OKF knowledge-base work.`,
+    intentAgent: ` for ${label}`,
+    inferSubjects: "the display name, target folder, and current agent",
+    agentTargetClause: `The current agent is \`${agentsTarget}\`; use \`--agents ${agentsTarget}\` unless the user explicitly asks for additional clients.`,
+    agentsTarget,
+    guidanceWrite: `${label} workspace-local guidance created by the runtime's \`init --agents ${agentsTarget}\` operation.`,
+    workspaceInvocation: `\`${routePrefix}${skillName}\``,
+    freshSession: `a fresh ${label} ${sessionNoun}`,
+    repairIntent: `Install or repair ${label} workspace-local guidance for a selected OKF Harness workspace.`,
+    repairAgentTargetClause: `Repair only ${label} unless the user explicitly asks for another agent.`,
+    repairInvokedGuidance: `${label} workspace-local guidance`,
+    currentGuidanceState: `current ${label} guidance`,
+    managedGuidance: `${label} workspace guidance`,
+    guidanceMissingState: `${label} workspace-local guidance`,
+  };
+}
+
 export const bootstrapAgentProfiles: Record<BootstrapAgent, BootstrapAgentProfile> = {
   codex: {
     command: codexIntegration.command,
@@ -94,26 +127,12 @@ export const bootstrapAgentProfiles: Record<BootstrapAgent, BootstrapAgentProfil
     targetDirectory: ".agents",
     stateDirectoryEnv: "CODEX_HOME",
     stateDirectory: ".codex",
-    compatibility:
-      "Designed for Codex with local shell and npx access. The Harness runtime is resolved through the launcher.",
-    description:
-      "Unified OKF Harness entrypoint for Codex. Use when the user asks to create, find, select, repair, check, ingest into, reconcile, answer from, or graph an OKF Harness workspace. Do not use for generic Markdown editing, repository maintenance, repository dependency graphs, or non-OKF knowledge-base work.",
-    intentAgent: " for Codex",
-    inferSubjects: "the display name, target folder, and current agent",
-    agentTargetClause:
-      "The current agent is `codex`; use `--agents codex` unless the user explicitly asks for additional clients.",
-    agentsTarget: "codex",
-    guidanceWrite:
-      "Codex workspace-local guidance created by the runtime's `init --agents codex` operation.",
-    workspaceInvocation: "`$okf-harness`",
-    freshSession: "a fresh Codex thread",
-    repairIntent:
-      "Install or repair Codex workspace-local guidance for a selected OKF Harness workspace.",
-    repairAgentTargetClause: "Repair only Codex unless the user explicitly asks for another agent.",
-    repairInvokedGuidance: "Codex workspace-local guidance",
-    currentGuidanceState: "current Codex guidance",
-    managedGuidance: "Codex workspace guidance",
-    guidanceMissingState: "Codex workspace-local guidance",
+    ...hostRenderProfile({
+      label: codexIntegration.label,
+      routePrefix: "$",
+      agentsTarget: "codex",
+      sessionNoun: "thread",
+    }),
   },
   claude: {
     command: claudeIntegration.command,
@@ -123,27 +142,12 @@ export const bootstrapAgentProfiles: Record<BootstrapAgent, BootstrapAgentProfil
     targetDirectory: ".claude",
     stateDirectoryEnv: "CLAUDE_CONFIG_DIR",
     stateDirectory: ".claude",
-    compatibility:
-      "Designed for Claude Code with local shell and npx access. The Harness runtime is resolved through the launcher.",
-    description:
-      "Unified OKF Harness entrypoint for Claude Code. Use when the user asks to create, find, select, repair, check, ingest into, reconcile, answer from, or graph an OKF Harness workspace. Do not use for generic Markdown editing, repository maintenance, repository dependency graphs, or non-OKF knowledge-base work.",
-    intentAgent: " for Claude Code",
-    inferSubjects: "the display name, target folder, and current agent",
-    agentTargetClause:
-      "The current agent is `claude`; use `--agents claude` unless the user explicitly asks for additional clients.",
-    agentsTarget: "claude",
-    guidanceWrite:
-      "Claude Code workspace-local guidance created by the runtime's `init --agents claude` operation.",
-    workspaceInvocation: "`/okf-harness`",
-    freshSession: "a fresh Claude Code session",
-    repairIntent:
-      "Install or repair Claude Code workspace-local guidance for a selected OKF Harness workspace.",
-    repairAgentTargetClause:
-      "Repair only Claude Code unless the user explicitly asks for another agent.",
-    repairInvokedGuidance: "Claude Code workspace-local guidance",
-    currentGuidanceState: "current Claude Code guidance",
-    managedGuidance: "Claude Code workspace guidance",
-    guidanceMissingState: "Claude Code workspace-local guidance",
+    ...hostRenderProfile({
+      label: claudeIntegration.label,
+      routePrefix: "/",
+      agentsTarget: "claude",
+      sessionNoun: "session",
+    }),
   },
 };
 

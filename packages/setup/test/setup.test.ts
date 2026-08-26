@@ -396,6 +396,39 @@ process.exit(result.status ?? 1);
     expect(result.outcome?.code).toBe("DELEGATED");
   });
 
+  it("parses setup flags, --agents in both forms, and rejects bad options", async () => {
+    const bin = await mkdtemp(path.join(tmpdir(), "okfh-setup-args-"));
+    await writeFakeExecutable(bin, "codex");
+    const run = (...args: string[]) =>
+      runSetup(["node", "okf-harness-setup", ...args], captureIo(), {
+        env: { PATH: bin },
+        nodeVersion: "v22.0.0",
+      });
+
+    for (const form of [["--agents", "codex"], ["--agents=codex"], ["--agents=codex,pi"]]) {
+      const ok = await run("--dry-run", ...form);
+      expect(ok.exitCode).toBe(0);
+      expect(ok.stdout).toContain("[x] Codex");
+    }
+
+    const combined = await run("--dry-run", "--runtime-only", "--verify-remote", "--yes");
+    expect(combined.exitCode).toBe(0);
+
+    const failures: [string[], string][] = [
+      [["--agents"], "argument missing"],
+      [["--agents", "nope"], "Setup agents must be:"],
+      [["--nope"], "Unknown option '--nope'"],
+      [["stray"], "Unexpected argument 'stray'"],
+    ];
+    for (const [bad, fragment] of failures) {
+      const failed = await run(...bad);
+      expect(failed.exitCode).toBe(1);
+      // node:util parseArgs owns the wording of its own errors; the repo-owned
+      // --agents message keeps the CONTEXT.md product language.
+      expect(failed.stderr).toContain(fragment);
+    }
+  });
+
   it("prints a local setup plan with detected choices and install-later guidance", async () => {
     const bin = await mkdtemp(path.join(tmpdir(), "okfh-setup-bin-"));
     await writeFakeExecutable(bin, "codex");

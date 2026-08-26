@@ -9,7 +9,6 @@ import {
   commandStdout,
   detectGlobalPackageVersion,
   detectShadowingGlobalInstalls,
-  executableExistsOnPath,
   findExecutable,
   type NativeInstallCommand,
   nodeErrorCode,
@@ -91,38 +90,6 @@ describe("findExecutable", () => {
     await expect(
       findExecutable("okfh", { PATH: bin }, (executablePath) => executablePath.endsWith("okfh")),
     ).resolves.toBe(path.join(bin, "okfh"));
-  });
-});
-
-describe("executableExistsOnPath", () => {
-  it("resolves true for a present executable", async () => {
-    const bin = await fakeBin({ codex: "#!/bin/sh\nexit 0\n" });
-    await expect(
-      executableExistsOnPath("codex", {
-        env: { PATH: bin },
-        runtimePlatform: process.platform,
-      }),
-    ).resolves.toBe(true);
-  });
-
-  it("resolves false for a missing executable", async () => {
-    const bin = await fakeBin({ codex: "#!/bin/sh\nexit 0\n" });
-    await expect(
-      executableExistsOnPath("claude", {
-        env: { PATH: bin },
-        runtimePlatform: process.platform,
-      }),
-    ).resolves.toBe(false);
-  });
-
-  it("splits PATH with the platform delimiter and finds PATHEXT variants on win32", async () => {
-    const bin = await fakeBin({ "codex.CMD": "@exit /b 0\r\n" });
-    await expect(
-      executableExistsOnPath("codex", {
-        env: { PATH: `${bin};C:\\other`, PATHEXT: ".CMD" },
-        runtimePlatform: "win32",
-      }),
-    ).resolves.toBe(true);
   });
 });
 

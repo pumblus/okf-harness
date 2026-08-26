@@ -17,6 +17,10 @@ export * from "./config/index.js";
 export * from "./evidence/index.js";
 export * from "./graph/index.js";
 export {
+  REFERENCE_SOURCE_MISSING,
+  type ReferenceSourceLink,
+} from "./lineage/index.js";
+export {
   BROKEN_LINK,
   type LintIssue,
   type LintResult,
@@ -26,9 +30,7 @@ export {
   OKF_INVALID_FRONTMATTER,
   OKF_MISSING_FRONTMATTER,
   OKF_MISSING_TYPE,
-  REFERENCE_SOURCE_MISSING,
   RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
-  type ReferenceSourceLink,
   SOURCE_HASH_DRIFT,
   SOURCE_LINEAGE_SUSPECTED,
   SOURCE_MISSING,

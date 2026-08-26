@@ -5,16 +5,11 @@ import { CONFIG_INVALID } from "../config/index.js";
 import { buildWorkspaceGraphDataFromSnapshot, type GraphBacklinksData } from "../graph/index.js";
 import {
   assertSnapshotScannable,
+  REFERENCE_SOURCE_MISSING,
   readWorkspaceSnapshot,
   type WorkspaceSnapshot,
 } from "../lineage/index.js";
-import {
-  BROKEN_LINK,
-  type LintIssue,
-  REFERENCE_SOURCE_MISSING,
-  SOURCE_HASH_DRIFT,
-  SOURCE_MISSING,
-} from "../lint/index.js";
+import { BROKEN_LINK, type LintIssue, SOURCE_HASH_DRIFT, SOURCE_MISSING } from "../lint/index.js";
 import { type OkfMarkdownFile, scanConcepts } from "../okf/concepts.js";
 import { okfDocumentView } from "../okf/document.js";
 import { safeResolveWorkspacePath, toPosixRelativePath } from "../paths/index.js";
