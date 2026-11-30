@@ -1,21 +1,17 @@
 # OKF Harness
 
-An agent-first, local-first, terminal-native harness for maintaining OKF-compatible LLM Wikis through coding agents. The unified agent entrypoint is `okf-harness`; the CLI alias is `okfh`.
+An agent-first, local-first, terminal-native harness for maintaining OKF-compatible LLM Wikis through coding agents. Unified agent entrypoint: `okf-harness`; CLI alias: `okfh`. Shared engineering skills and issue/domain conventions live in `../dev-home/`.
 
-## Toolchain
+## Toolchain & Boundaries
 
-- pnpm 11 (not npm), Node >= 22. Scripts: `pnpm -w run test`, `pnpm -w run typecheck`, `pnpm -w run lint`, `pnpm -w run build` (`-w` targets the workspace root from any directory). Lint is Biome plus the llms docs freshness check.
-- Layering rule: `packages/core` imports nothing from other packages; `packages/cli` is the bridge between core and agent-pack.
+- **Package manager & runtime:** `pnpm` 11 (not `npm`), Node >= 22. Run root scripts with `-w` from any directory: `pnpm -w run test`, `pnpm -w run typecheck`, `pnpm -w run lint` (Biome + `docs:llms:check`), `pnpm -w run build`.
+- **Package layering:** `packages/core` stays free of imports from sibling packages; `packages/cli` bridges `core` and `agent-pack`, exposing `--json` across commands.
+- **Immutable fixtures:** keep `examples/*/raw/sources/` untouched; register a new raw source instead of editing an existing one.
 
-## Repo layout
+## Context Pointers
 
-- `packages/core` — harness logic; `packages/cli` — `okfh` command surface, `--json` everywhere; `packages/agent-pack` — agent guidance renderers and skill templates; `packages/setup` — universal setup; `packages/native-integration` — host installers.
-- `skills/okf-harness` — the unified host entrypoint skill.
-- `examples/` — dogfood workspaces whose `raw/sources/` are immutable fixtures.
-- `docs/`, `site/`, `CONTEXT.md` — product docs, website sources, glossary.
-
-## Read before you act
-
-- Before finishing a change: run the [verify loop](docs/agents/verify.md).
-- Before writing user-facing text, running or documenting `okfh` commands, or changing cross-package behavior: read [read-before-write](docs/agents/read-before-write.md).
-- Before opening a PR: read [CONTRIBUTING.md](CONTRIBUTING.md) and follow the [guardrails](docs/agents/guardrails.md).
+- **Finishing any change** → run the [verify loop](docs/agents/verify.md).
+- **User-facing text, `okfh` CLI contracts, workflows, or cross-package/feature changes** → read [docs/agents/read-before-write.md](docs/agents/read-before-write.md) (routes to `CONTEXT.md`, `docs/CLI.md`, `docs/WORKFLOWS.md`, `docs/adr/`, `docs/ROADMAP.md`).
+- **Opening a PR** → read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/agents/guardrails.md](docs/agents/guardrails.md).
+- **Preparing or validating a public release** → read [docs/agents/release.md](docs/agents/release.md).
+- **GitHub issues, triage labels, or ADR workflow** → read `../dev-home/docs/issue-tracker.md`, `../dev-home/docs/triage-labels.md`, and `../dev-home/docs/domain.md` (this repo's product glossary is `CONTEXT.md`).
