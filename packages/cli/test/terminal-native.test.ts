@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { makeTempDir as mkdtemp, runJsonCli } from "./helpers.js";
+import { makeTempDir as mkdtemp, runJsonCli, useFakeDoctorEnv } from "./helpers.js";
 
 describe("@okf-harness/cli terminal-native smoke", () => {
   it("runs init, source add, ingest plan, check, and graph through okfh --json", async () => {
@@ -42,7 +42,14 @@ describe("@okf-harness/cli terminal-native smoke", () => {
         "okfh doctor --json",
       );
     }
-    const doctor = await runJsonCli(["node", "okfh", "doctor", "--workspace", workspace, "--json"]);
+    const fakeDoctorEnv = await useFakeDoctorEnv();
+    const doctor = await (async () => {
+      try {
+        return await runJsonCli(["node", "okfh", "doctor", "--workspace", workspace, "--json"]);
+      } finally {
+        await fakeDoctorEnv.restore();
+      }
+    })();
     expect(doctor).toMatchObject({
       exitCode: 0,
       stderr: "",

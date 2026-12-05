@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { onTestFinished } from "vitest";
 import { runCli } from "../src/index.js";
@@ -213,4 +214,64 @@ export async function listRawSourceFiles(workspace: string): Promise<string[]> {
         .join(path.posix.sep),
     )
     .sort();
+}
+
+export async function useFakeDoctorEnv(): Promise<{
+  paths: {
+    claudeHome: string;
+    codexStateDirectory: string;
+    runtimePath: string | undefined;
+  };
+  restore: () => Promise<void>;
+}> {
+  const root = await mkdtemp(path.join(tmpdir(), "okfh-doctor-env-"));
+  const home = path.join(root, "home");
+  const codexStateDirectory = path.join(root, ".codex");
+  const claudeHome = path.join(root, ".claude");
+  const bin = path.join(root, "bin");
+  await writeFakeExecutable(bin, "git");
+  await writeFakeExecutable(bin, "npm");
+  await writeFakeExecutable(bin, "pnpm");
+  await writeFakeWindowsCommand(bin, "git.cmd");
+  await writeFakeWindowsCommand(bin, "npm.cmd");
+  await writeFakeWindowsCommand(bin, "pnpm.cmd");
+
+  const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE"] as const;
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]])) as Record<
+    (typeof keys)[number],
+    string | undefined
+  >;
+  process.env.CLAUDE_CONFIG_DIR = claudeHome;
+  process.env.CODEX_HOME = codexStateDirectory;
+  process.env.HOME = home;
+  process.env.PATH = bin;
+  delete process.env.USERPROFILE;
+
+  return {
+    paths: { claudeHome, codexStateDirectory, runtimePath: previous.PATH },
+    restore: async () => {
+      for (const key of keys) {
+        const value = previous[key];
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+      await rm(root, { force: true, recursive: true });
+    },
+  };
+}
+
+export async function writeFakeExecutable(bin: string, name: string): Promise<void> {
+  await mkdir(bin, { recursive: true });
+  const executable = path.join(bin, name);
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", "utf8");
+  await chmod(executable, 0o755);
+}
+
+async function writeFakeWindowsCommand(bin: string, name: string): Promise<void> {
+  const executable = path.join(bin, name);
+  await writeFile(executable, "@exit /b 0\r\n", "utf8");
+  await chmod(executable, 0o755);
 }
