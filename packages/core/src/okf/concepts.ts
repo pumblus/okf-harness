@@ -1,5 +1,6 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { TextDecoder } from "node:util";
 import type { WorkspaceConfig } from "../config/index.js";
 import {
   safeResolveWorkspacePath,
@@ -7,17 +8,18 @@ import {
   toPosixRelativePath,
   type WorkspacePathResolution,
 } from "../paths/index.js";
-import { okfDocumentView } from "./document.js";
+import { analyzeOkfFile } from "./document.js";
 import { type MarkdownFrontmatter, parseMarkdownFrontmatter } from "./frontmatter.js";
 
-// log.md is no longer scaffolded; it stays reserved so a leftover log file in an older
-// workspace is ignored instead of being scanned as a concept document.
 const RESERVED_OKF_FILENAMES = new Set(["index.md", "log.md"]);
+const RACY_NS = 25_000_000n;
+const fatalUtf8 = new TextDecoder("utf-8", { fatal: true });
+const lenientUtf8 = new TextDecoder("utf-8");
+
 export const SCAN_FAILED = "SCAN_FAILED" as const;
 
 export class ConceptScanError extends Error {
   readonly code = SCAN_FAILED;
-
   constructor(
     message: string,
     readonly details: Record<string, unknown> = {},
@@ -35,6 +37,7 @@ export type OkfMarkdownFile = {
   isReserved: boolean;
   markdown: string;
   frontmatter: MarkdownFrontmatter;
+  validUtf8?: boolean;
 };
 
 export type OkfConcept = {
@@ -58,82 +61,135 @@ export type ConceptScanResult = {
   concepts: OkfConcept[];
 };
 
+type CachedScanEntry = {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  workspaceRoot: string;
+  wikiRoot: string;
+  file: OkfMarkdownFile;
+  concept: OkfConcept | undefined;
+};
+
+const fileScanCache = new Map<string, CachedScanEntry>();
+
 export async function scanConcepts(
   workspaceRoot: string,
   config: { okf: Pick<WorkspaceConfig["okf"], "bundle_root"> },
 ): Promise<ConceptScanResult> {
   let wikiRoot: WorkspacePathResolution;
-  let markdownFiles: OkfMarkdownFile[];
+  let items: Array<{ file: OkfMarkdownFile; concept: OkfConcept | undefined }>;
 
   try {
     wikiRoot = await safeResolveWorkspacePath(workspaceRoot, config.okf.bundle_root);
-    const files = await scanMarkdownFiles(wikiRoot.absolutePath);
-    markdownFiles = await Promise.all(
-      files.map(async (absolutePath) => {
+    const dirEntries = await readdir(wikiRoot.absolutePath, {
+      recursive: true,
+      withFileTypes: true,
+    });
+    const mdPaths: string[] = [];
+    for (const entry of dirEntries) {
+      if (entry.isFile() && entry.name.endsWith(".md")) {
+        mdPaths.push(path.join(entry.parentPath, entry.name));
+      }
+    }
+    mdPaths.sort((a, b) => a.localeCompare(b));
+    const nowNs = BigInt(Date.now()) * 1_000_000n;
+
+    items = await Promise.all(
+      mdPaths.map(async (absolutePath) => {
+        const st = await stat(absolutePath, { bigint: true });
+        const cached = fileScanCache.get(absolutePath);
+        if (
+          cached !== undefined &&
+          cached.workspaceRoot === wikiRoot.workspaceRoot &&
+          cached.wikiRoot === wikiRoot.absolutePath &&
+          cached.dev === st.dev &&
+          cached.ino === st.ino &&
+          cached.size === st.size &&
+          cached.mtimeNs === st.mtimeNs &&
+          cached.ctimeNs === st.ctimeNs &&
+          nowNs - st.mtimeNs > RACY_NS &&
+          nowNs - st.ctimeNs > RACY_NS
+        ) {
+          return { file: cached.file, concept: cached.concept };
+        }
+
+        const bytes = await readFile(absolutePath);
+        let markdown: string;
+        let validUtf8 = true;
+        try {
+          markdown = fatalUtf8.decode(bytes);
+        } catch {
+          validUtf8 = false;
+          markdown = lenientUtf8.decode(bytes);
+        }
+
         const bundlePath = toPosixRelativePath(wikiRoot.absolutePath, absolutePath);
-        const markdown = await readFile(absolutePath, "utf8");
-        return {
+        const workspacePath = toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath);
+        const conceptId = bundlePath.slice(0, -3);
+        const isReserved = RESERVED_OKF_FILENAMES.has(path.posix.basename(bundlePath));
+        const frontmatter = parseMarkdownFrontmatter(markdown);
+        const file: OkfMarkdownFile = {
           absolutePath,
-          workspacePath: toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath),
+          workspacePath,
           bundlePath,
-          conceptId: conceptIdFromPath(bundlePath),
-          isReserved: isReservedOkfFile(bundlePath),
+          conceptId,
+          isReserved,
           markdown,
-          frontmatter: parseMarkdownFrontmatter(markdown),
-        } satisfies OkfMarkdownFile;
+          frontmatter,
+          validUtf8,
+        };
+        const analyzed = analyzeOkfFile(file);
+        let concept: OkfConcept | undefined;
+        if (!isReserved && frontmatter.ok && analyzed.view.type !== undefined) {
+          concept = {
+            id: conceptId,
+            absolutePath,
+            workspacePath,
+            bundlePath,
+            type: analyzed.view.type,
+            tags: analyzed.view.tags,
+            frontmatter: frontmatter.data,
+            body: analyzed.view.body,
+          };
+          const rawTitle = frontmatter.data.title;
+          if (typeof rawTitle === "string" && rawTitle.trim().length > 0) concept.title = rawTitle;
+          if (analyzed.view.description !== undefined)
+            concept.description = analyzed.view.description;
+          if (analyzed.view.timestamp !== undefined) concept.timestamp = analyzed.view.timestamp;
+        }
+
+        if (fileScanCache.size > 8192) fileScanCache.clear();
+        fileScanCache.set(absolutePath, {
+          dev: st.dev,
+          ino: st.ino,
+          size: st.size,
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+          workspaceRoot: wikiRoot.workspaceRoot,
+          wikiRoot: wikiRoot.absolutePath,
+          file,
+          concept,
+        });
+        return { file, concept };
       }),
     );
   } catch (error) {
     throw new ConceptScanError(
       error instanceof Error ? error.message : "Could not scan OKF wiki.",
-      {
-        wikiRoot: config.okf.bundle_root,
-      },
+      { wikiRoot: config.okf.bundle_root },
     );
   }
-
-  const concepts = markdownFiles.flatMap((file) => {
-    if (file.isReserved || !file.frontmatter.ok) {
-      return [];
-    }
-
-    const document = okfDocumentView(file);
-    if (document.type === undefined) {
-      return [];
-    }
-
-    const concept: OkfConcept = {
-      id: file.conceptId,
-      absolutePath: file.absolutePath,
-      workspacePath: file.workspacePath,
-      bundlePath: file.bundlePath,
-      type: document.type,
-      tags: document.tags,
-      frontmatter: file.frontmatter.data,
-      body: document.body,
-    };
-
-    const title = file.frontmatter.data.title;
-    if (typeof title === "string" && title.trim().length > 0) {
-      concept.title = title;
-    }
-
-    if (document.description !== undefined) {
-      concept.description = document.description;
-    }
-
-    if (document.timestamp !== undefined) {
-      concept.timestamp = document.timestamp;
-    }
-
-    return [concept];
-  });
 
   return {
     workspaceRoot: wikiRoot.workspaceRoot,
     wikiRoot: wikiRoot.absolutePath,
-    files: markdownFiles.sort((left, right) => left.bundlePath.localeCompare(right.bundlePath)),
-    concepts: concepts.sort((left, right) => left.id.localeCompare(right.id)),
+    files: items.map((i) => i.file).sort((a, b) => a.bundlePath.localeCompare(b.bundlePath)),
+    concepts: items
+      .flatMap((i) => (i.concept === undefined ? [] : [i.concept]))
+      .sort((a, b) => a.id.localeCompare(b.id)),
   };
 }
 
@@ -142,33 +198,6 @@ export function conceptIdFromPath(markdownPath: string): string {
   if (!normalized.endsWith(".md")) {
     throw new Error(`Concept path must end with .md: ${markdownPath}`);
   }
-
-  const withoutWikiPrefix = normalized.startsWith("wiki/")
-    ? normalized.slice("wiki/".length)
-    : normalized;
-  return withoutWikiPrefix.slice(0, -".md".length);
-}
-
-function isReservedOkfFile(bundlePath: string): boolean {
-  return RESERVED_OKF_FILENAMES.has(path.posix.basename(toPosixPath(bundlePath)));
-}
-
-async function scanMarkdownFiles(root: string): Promise<string[]> {
-  const entries = await readdir(root, { withFileTypes: true });
-  const nested = await Promise.all(
-    entries.map(async (entry) => {
-      const absolutePath = path.join(root, entry.name);
-      if (entry.isDirectory()) {
-        return scanMarkdownFiles(absolutePath);
-      }
-
-      if (entry.isFile() && entry.name.endsWith(".md")) {
-        return [absolutePath];
-      }
-
-      return [];
-    }),
-  );
-
-  return nested.flat().sort((left, right) => left.localeCompare(right));
+  const withoutWiki = normalized.startsWith("wiki/") ? normalized.slice(5) : normalized;
+  return withoutWiki.slice(0, -3);
 }

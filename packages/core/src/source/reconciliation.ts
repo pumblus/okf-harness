@@ -3,13 +3,15 @@ import path from "node:path";
 import { loadWorkspaceConfig, type WorkspaceConfig } from "../config/index.js";
 import { errorCode } from "../paths/index.js";
 import {
+  isSourceId,
+  type JsonlRow,
   MANIFEST_INVALID,
+  readJsonlRows,
   readSourceManifest,
   SOURCE_NOT_REGISTERED,
   SourceManagementError,
   type SourceManifestEntry,
 } from "./index.js";
-import { isSourceId, type JsonlRow, readJsonlRows } from "./jsonl.js";
 
 export const RECONCILIATION_EDGE_UNKNOWN = "RECONCILIATION_EDGE_UNKNOWN" as const;
 export const RECONCILIATION_LEDGER_INVALID = "RECONCILIATION_LEDGER_INVALID" as const;
@@ -21,58 +23,41 @@ export type ReconciliationAcknowledgement = {
   revision_source_id: string;
   note: string;
 };
-
-/**
- * One suspected-revision edge: a later-registered file source suspected to revise an
- * earlier sibling that shares its original filename but differs in content hash.
- */
 export type ReconciliationEdge = {
   original: string;
   priorSourceId: string;
   revisionSourceId: string;
 };
-
-/** Backward-compatible name for an unacknowledged reconciliation edge. */
 export type DanglingReconciliation = ReconciliationEdge;
-
 export type ReconciliationLedgerIssue = {
   code: typeof RECONCILIATION_LEDGER_INVALID;
   message: string;
   path: string;
   line: number;
 };
-
 export type ReconciliationLedgerReadResult = {
   entries: ReconciliationAcknowledgement[];
   issues: ReconciliationLedgerIssue[];
 };
-
 export type ClearReconciliationOptions = {
   workspaceRoot: string;
   priorSourceId: string;
   revisionSourceId: string;
   note: string;
 };
-
 export type ClearReconciliationResult = {
   workspaceRoot: string;
   ledgerPath: string;
   acknowledgement: ReconciliationAcknowledgement;
 };
 
-/**
- * The ledger lives beside the manifest, which keeps acknowledgment state with the
- * rest of the workspace's wiki state. `raw/` is immutable by design, so a workspace
- * that points its manifest there cannot host the ledger.
- */
 export function reconciliationLedgerPath(config: WorkspaceConfig): string {
-  const directory = path.posix.dirname(config.paths.manifest);
-  const ledgerPath =
-    directory === "." ? "reconciliation.jsonl" : `${directory}/reconciliation.jsonl`;
-  for (const immutableRoot of [config.paths.raw_sources, config.paths.raw_inbox]) {
-    if (ledgerPath === immutableRoot || ledgerPath.startsWith(`${immutableRoot}/`)) {
+  const dir = path.posix.dirname(config.paths.manifest);
+  const ledgerPath = dir === "." ? "reconciliation.jsonl" : `${dir}/reconciliation.jsonl`;
+  for (const root of [config.paths.raw_sources, config.paths.raw_inbox]) {
+    if (ledgerPath === root || ledgerPath.startsWith(`${root}/`)) {
       throw new SourceManagementError(
-        `Reconciliation ledger would fall under immutable ${immutableRoot}; move paths.manifest out of it.`,
+        `Reconciliation ledger would fall under immutable ${root}; move paths.manifest out of it.`,
         RECONCILIATION_LEDGER_PATH_UNSAFE,
       );
     }
@@ -80,59 +65,37 @@ export function reconciliationLedgerPath(config: WorkspaceConfig): string {
   return ledgerPath;
 }
 
-function isReconciledEdge(
-  entries: ReconciliationAcknowledgement[],
-  priorSourceId: string,
-  revisionSourceId: string,
-): boolean {
-  return entries.some(
-    (entry) =>
-      entry.prior_source_id === priorSourceId && entry.revision_source_id === revisionSourceId,
-  );
-}
-
-/**
- * Suspected-revision edges derived from the manifest alone, recomputed every call.
- * File sources sharing an original filename form a group in added order; the latest
- * entry is the suspected revision of each earlier sibling with a different hash.
- */
 function suspectedRevisions(entries: SourceManifestEntry[]): ReconciliationEdge[] {
-  const entriesByOriginal = new Map<string, SourceManifestEntry[]>();
+  const byOriginal = new Map<string, SourceManifestEntry[]>();
   for (const entry of entries) {
-    if (entry.kind !== "file") {
-      continue;
-    }
-    const siblings = entriesByOriginal.get(entry.original) ?? [];
-    siblings.push(entry);
-    entriesByOriginal.set(entry.original, siblings);
+    if (entry.kind !== "file") continue;
+    const list = byOriginal.get(entry.original);
+    if (list) list.push(entry);
+    else byOriginal.set(entry.original, [entry]);
   }
-
-  return [...entriesByOriginal.values()].flatMap((siblings) => {
-    const revision = siblings.at(-1);
-    if (revision === undefined) {
-      return [];
+  const edges: ReconciliationEdge[] = [];
+  for (const siblings of byOriginal.values()) {
+    const rev = siblings.at(-1);
+    if (!rev) continue;
+    for (let i = 0; i < siblings.length - 1; i += 1) {
+      const prior = siblings[i] as SourceManifestEntry;
+      if (prior.sha256 !== rev.sha256) {
+        edges.push({ original: rev.original, priorSourceId: prior.id, revisionSourceId: rev.id });
+      }
     }
-    return siblings.slice(0, -1).flatMap((prior) =>
-      prior.sha256 === revision.sha256
-        ? []
-        : [
-            {
-              original: revision.original,
-              priorSourceId: prior.id,
-              revisionSourceId: revision.id,
-            } satisfies ReconciliationEdge,
-          ],
-    );
-  });
+  }
+  return edges;
 }
 
-/** Suspected-revision edges no acknowledgment covers yet. */
 export function danglingReconciliations(
   entries: SourceManifestEntry[],
   acknowledgements: ReconciliationAcknowledgement[],
 ): ReconciliationEdge[] {
+  const ackSet = new Set(
+    acknowledgements.map((a) => `${a.prior_source_id}\0${a.revision_source_id}`),
+  );
   return suspectedRevisions(entries).filter(
-    (edge) => !isReconciledEdge(acknowledgements, edge.priorSourceId, edge.revisionSourceId),
+    (e) => !ackSet.has(`${e.priorSourceId}\0${e.revisionSourceId}`),
   );
 }
 
@@ -145,17 +108,16 @@ export async function clearReconciliation(
   if (manifest.issues.length > 0) {
     throw new SourceManagementError("Source manifest contains invalid rows.", MANIFEST_INVALID);
   }
-
-  for (const sourceId of [options.priorSourceId, options.revisionSourceId]) {
-    if (!manifest.entries.some((entry) => entry.id === sourceId)) {
+  const knownIds = new Set(manifest.entries.map((e) => e.id));
+  for (const id of [options.priorSourceId, options.revisionSourceId]) {
+    if (!knownIds.has(id)) {
       throw new SourceManagementError(
-        `Source is not registered: ${sourceId}`,
+        `Source is not registered: ${id}`,
         SOURCE_NOT_REGISTERED,
         workspaceRoot,
       );
     }
   }
-
   const note = options.note.trim();
   if (note.length === 0) {
     throw new SourceManagementError(
@@ -164,11 +126,9 @@ export async function clearReconciliation(
       workspaceRoot,
     );
   }
-
   const edge = suspectedRevisions(manifest.entries).find(
-    (candidate) =>
-      candidate.priorSourceId === options.priorSourceId &&
-      candidate.revisionSourceId === options.revisionSourceId,
+    (e) =>
+      e.priorSourceId === options.priorSourceId && e.revisionSourceId === options.revisionSourceId,
   );
   if (edge === undefined) {
     throw new SourceManagementError(
@@ -177,7 +137,6 @@ export async function clearReconciliation(
       workspaceRoot,
     );
   }
-
   const ledger = await readReconciliationLedger(workspaceRoot, config);
   if (ledger.issues.length > 0) {
     throw new SourceManagementError(
@@ -186,17 +145,15 @@ export async function clearReconciliation(
       workspaceRoot,
     );
   }
-
   const acknowledgement: ReconciliationAcknowledgement = {
     prior_source_id: edge.priorSourceId,
     revision_source_id: edge.revisionSourceId,
     note,
   };
   const ledgerPath = reconciliationLedgerPath(config);
-  const absoluteLedgerPath = path.join(workspaceRoot, ledgerPath);
-  await mkdir(path.dirname(absoluteLedgerPath), { recursive: true });
-  await appendFile(absoluteLedgerPath, `${JSON.stringify(acknowledgement)}\n`, "utf8");
-
+  const absPath = path.join(workspaceRoot, ledgerPath);
+  await mkdir(path.dirname(absPath), { recursive: true });
+  await appendFile(absPath, `${JSON.stringify(acknowledgement)}\n`, "utf8");
   return { workspaceRoot, ledgerPath, acknowledgement };
 }
 
@@ -205,20 +162,17 @@ export async function readReconciliationLedger(
   config?: WorkspaceConfig,
 ): Promise<ReconciliationLedgerReadResult> {
   const workspaceRoot = path.resolve(workspaceRootInput);
-  const workspaceConfig = config ?? (await loadWorkspaceConfig(workspaceRoot));
-  const ledgerPath = reconciliationLedgerPath(workspaceConfig);
-  const entries: ReconciliationAcknowledgement[] = [];
-  const issues: ReconciliationLedgerIssue[] = [];
+  const cfg = config ?? (await loadWorkspaceConfig(workspaceRoot));
+  const ledgerPath = reconciliationLedgerPath(cfg);
   let rows: JsonlRow[];
   try {
     rows = await readJsonlRows(path.join(workspaceRoot, ledgerPath));
   } catch (error) {
-    if (errorCode(error) !== "ENOENT") {
-      throw error;
-    }
+    if (errorCode(error) !== "ENOENT") throw error;
     rows = [];
   }
-
+  const entries: ReconciliationAcknowledgement[] = [];
+  const issues: ReconciliationLedgerIssue[] = [];
   for (const row of rows) {
     if (!row.ok) {
       issues.push({
@@ -229,51 +183,45 @@ export async function readReconciliationLedger(
       });
       continue;
     }
-
-    const entry = parseAcknowledgement(row.value);
-    if (entry.ok) {
-      entries.push(entry.entry);
+    const val = row.value as Record<string, unknown> | null;
+    if (typeof val !== "object" || val === null || Array.isArray(val)) {
+      issues.push({
+        code: RECONCILIATION_LEDGER_INVALID,
+        path: ledgerPath,
+        line: row.line,
+        message: "Ledger row must be a JSON object.",
+      });
       continue;
     }
-
-    issues.push({
-      code: RECONCILIATION_LEDGER_INVALID,
-      path: ledgerPath,
-      line: row.line,
-      message: entry.message,
+    const missing = (["prior_source_id", "revision_source_id", "note"] as const).find(
+      (f) => typeof val[f] !== "string" || (val[f] as string).trim().length === 0,
+    );
+    if (missing !== undefined) {
+      issues.push({
+        code: RECONCILIATION_LEDGER_INVALID,
+        path: ledgerPath,
+        line: row.line,
+        message: `Ledger row is missing a non-empty ${missing} field.`,
+      });
+      continue;
+    }
+    const badId = (["prior_source_id", "revision_source_id"] as const).find(
+      (f) => !isSourceId(String(val[f])),
+    );
+    if (badId !== undefined) {
+      issues.push({
+        code: RECONCILIATION_LEDGER_INVALID,
+        path: ledgerPath,
+        line: row.line,
+        message: `Ledger ${badId} must match src_YYYYMMDD_NNNN.`,
+      });
+      continue;
+    }
+    entries.push({
+      prior_source_id: String(val.prior_source_id),
+      revision_source_id: String(val.revision_source_id),
+      note: String(val.note),
     });
   }
-
   return { entries, issues };
-}
-
-function parseAcknowledgement(
-  value: unknown,
-): { ok: true; entry: ReconciliationAcknowledgement } | { ok: false; message: string } {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, message: "Ledger row must be a JSON object." };
-  }
-
-  const row = value as Record<string, unknown>;
-  const requiredStringFields = ["prior_source_id", "revision_source_id", "note"] as const;
-  for (const field of requiredStringFields) {
-    if (typeof row[field] !== "string" || row[field].trim().length === 0) {
-      return { ok: false, message: `Ledger row is missing a non-empty ${field} field.` };
-    }
-  }
-
-  for (const field of ["prior_source_id", "revision_source_id"] as const) {
-    if (!isSourceId(String(row[field]))) {
-      return { ok: false, message: `Ledger ${field} must match src_YYYYMMDD_NNNN.` };
-    }
-  }
-
-  return {
-    ok: true,
-    entry: {
-      prior_source_id: String(row.prior_source_id),
-      revision_source_id: String(row.revision_source_id),
-      note: String(row.note),
-    },
-  };
 }

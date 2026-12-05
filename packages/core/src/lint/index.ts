@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   REFERENCE_SOURCE_MISSING,
@@ -9,14 +8,13 @@ import {
   type WorkspaceSnapshot,
 } from "../lineage/index.js";
 import type { OkfMarkdownFile } from "../okf/concepts.js";
-import { okfDocumentView } from "../okf/document.js";
-import { parseMarkdownLinks, resolveOkfLinkTarget } from "../okf/links.js";
-import { errorCode } from "../paths/index.js";
+import { analyzeOkfFile } from "../okf/document.js";
+import { resolveOkfLinkTarget } from "../okf/links.js";
+import { errorCode, safeResolveWorkspacePath, toPosixRelativePath } from "../paths/index.js";
 import { MANIFEST_INVALID, type SourceManifestEntry } from "../source/index.js";
 import type { ReconciliationEdge } from "../source/reconciliation.js";
 
 export type LintSeverity = "error" | "warning" | "info";
-
 export type LintIssue = {
   code: string;
   severity: LintSeverity;
@@ -25,11 +23,7 @@ export type LintIssue = {
   line?: number;
   fixable?: boolean;
 };
-
-export type LintResult = {
-  ok: boolean;
-  issues: LintIssue[];
-};
+export type LintResult = { ok: boolean; issues: LintIssue[] };
 
 export const OKF_MISSING_FRONTMATTER = "OKF_MISSING_FRONTMATTER" as const;
 export const OKF_INVALID_FRONTMATTER = "OKF_INVALID_FRONTMATTER" as const;
@@ -43,23 +37,27 @@ export const BROKEN_LINK = "BROKEN_LINK" as const;
 export const MISSING_INDEX_ENTRY = "MISSING_INDEX_ENTRY" as const;
 export const WORKSPACE_READ_FAILED = "WORKSPACE_READ_FAILED" as const;
 
+const RACY_NS = 25_000_000n;
+const rawHashCache = new Map<
+  string,
+  { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; sha256: string }
+>();
+
 export async function lintWorkspace(workspaceRoot: string): Promise<LintResult> {
   return lintWorkspaceFromSnapshot(await readWorkspaceSnapshot(workspaceRoot));
 }
 
 export async function lintWorkspaceFromSnapshot(snapshot: WorkspaceSnapshot): Promise<LintResult> {
-  if (snapshot.config === undefined) {
-    return { ok: false, issues: snapshot.issues };
-  }
+  if (snapshot.config === undefined) return { ok: false, issues: snapshot.issues };
 
   const files = snapshot.files;
-  const manifestReadable = !snapshot.issues.some((issue) => issue.code === MANIFEST_INVALID);
+  const manifestReadable = !snapshot.issues.some((i) => i.code === MANIFEST_INVALID);
   const sourceIssues =
     manifestReadable && snapshot.manifestIssues.length === 0
       ? [
           ...(await lintRegisteredSources(snapshot.workspaceRoot, snapshot.manifestEntries)),
           ...lintSourceLineage(snapshot.dangling, snapshot.manifestEntries),
-          ...snapshot.referenceIssues.filter((issue) => issue.code === REFERENCE_SOURCE_MISSING),
+          ...snapshot.referenceIssues.filter((i) => i.code === REFERENCE_SOURCE_MISSING),
           ...(await lintUnregisteredRawSources(
             snapshot.workspaceRoot,
             snapshot.config.paths.raw_sources,
@@ -67,18 +65,98 @@ export async function lintWorkspaceFromSnapshot(snapshot: WorkspaceSnapshot): Pr
           )),
         ]
       : [];
+
   const issues = [
-    ...files.flatMap((file) => lintMarkdownFile(file)),
+    ...files.flatMap(lintMarkdownFile),
     ...lintWikiWarnings(files),
     ...snapshot.issues,
     ...snapshot.ledgerIssues.map(toErrorIssue),
     ...snapshot.manifestIssues.map(toErrorIssue),
     ...sourceIssues,
   ];
-  return {
-    ok: issues.every((issue) => issue.severity !== "error"),
-    issues,
-  };
+  return { ok: issues.every((i) => i.severity !== "error"), issues };
+}
+
+async function lintRegisteredSources(
+  workspaceRoot: string,
+  entries: SourceManifestEntry[],
+): Promise<LintIssue[]> {
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const nested = await Promise.all(
+    entries.map(async (entry): Promise<LintIssue[]> => {
+      let absolutePath: string;
+      try {
+        absolutePath = (await safeResolveWorkspacePath(workspaceRoot, entry.path)).absolutePath;
+      } catch {
+        return [readFailed(entry.path)];
+      }
+      let st: Awaited<ReturnType<typeof lstat>> & {
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+        dev: bigint;
+        ino: bigint;
+        size: bigint;
+      };
+      try {
+        st = (await lstat(absolutePath, { bigint: true })) as typeof st;
+      } catch (error) {
+        return [
+          errorCode(error) === "ENOENT"
+            ? {
+                code: SOURCE_MISSING,
+                severity: "error",
+                path: entry.path,
+                message: `Registered source is missing: ${entry.path}`,
+              }
+            : readFailed(entry.path),
+        ];
+      }
+      if (st.isSymbolicLink() || !st.isFile()) return [readFailed(entry.path)];
+
+      const cached = rawHashCache.get(absolutePath);
+      let actual: string;
+      if (
+        cached !== undefined &&
+        cached.dev === st.dev &&
+        cached.ino === st.ino &&
+        cached.size === st.size &&
+        cached.mtimeNs === st.mtimeNs &&
+        cached.ctimeNs === st.ctimeNs &&
+        nowNs - st.mtimeNs > RACY_NS &&
+        nowNs - st.ctimeNs > RACY_NS
+      ) {
+        actual = cached.sha256;
+      } else {
+        try {
+          const buf = await readFile(absolutePath);
+          actual = createHash("sha256").update(buf).digest("hex");
+          if (rawHashCache.size > 4096) rawHashCache.clear();
+          rawHashCache.set(absolutePath, {
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeNs: st.mtimeNs,
+            ctimeNs: st.ctimeNs,
+            sha256: actual,
+          });
+        } catch {
+          return [readFailed(entry.path)];
+        }
+      }
+
+      return actual === entry.sha256
+        ? []
+        : [
+            {
+              code: SOURCE_HASH_DRIFT,
+              severity: "error",
+              path: entry.path,
+              message: `Registered source hash changed: ${entry.path}`,
+            },
+          ];
+    }),
+  );
+  return nested.flat();
 }
 
 async function lintUnregisteredRawSources(
@@ -86,135 +164,61 @@ async function lintUnregisteredRawSources(
   rawSourcesPath: string,
   entries: SourceManifestEntry[],
 ): Promise<LintIssue[]> {
-  const rawRoot = path.join(workspaceRoot, rawSourcesPath);
-  const registeredPaths = new Set(entries.map((entry) => entry.path));
-  let files: string[];
+  const registered = new Set(entries.map((e) => e.path));
+  let resolvedRoot: string;
+  let dirEntries: import("node:fs").Dirent<string>[];
   try {
-    files = await scanRawSourceFiles(rawRoot);
-  } catch {
-    return [workspaceReadIssue(rawSourcesPath)];
-  }
-
-  return files.flatMap((filePath) => {
-    const workspacePath = path
-      .relative(workspaceRoot, filePath)
-      .split(path.sep)
-      .join(path.posix.sep);
-    if (registeredPaths.has(workspacePath) || isIgnoredRawSourceFile(workspacePath)) {
-      return [];
-    }
-
-    return [
-      {
-        code: "UNREGISTERED_RAW_SOURCE",
-        severity: "warning",
-        path: workspacePath,
-        message: `Raw source file is not registered in the manifest: ${workspacePath}`,
-      } satisfies LintIssue,
-    ];
-  });
-}
-
-async function scanRawSourceFiles(root: string): Promise<string[]> {
-  let entries: Dirent[];
-  try {
-    entries = await readdir(root, { withFileTypes: true });
+    resolvedRoot = (await safeResolveWorkspacePath(workspaceRoot, rawSourcesPath)).workspaceRoot;
+    const rawRoot = path.join(resolvedRoot, rawSourcesPath);
+    dirEntries = await readdir(rawRoot, { recursive: true, withFileTypes: true });
   } catch (error) {
-    if (errorCode(error) === "ENOENT") {
-      return [];
-    }
-    throw error;
+    if (errorCode(error) === "ENOENT") return [];
+    return [readFailed(rawSourcesPath)];
   }
-
-  const nested = await Promise.all(
-    entries.map(async (entry) => {
-      const entryPath = path.join(root, entry.name);
-      if (entry.isDirectory()) {
-        return scanRawSourceFiles(entryPath);
-      }
-      return entry.isFile() ? [entryPath] : [];
-    }),
-  );
-  return nested.flat();
+  const out: LintIssue[] = [];
+  for (const d of dirEntries) {
+    if (!d.isFile()) continue;
+    const wsPath = toPosixRelativePath(resolvedRoot, path.join(d.parentPath, d.name));
+    if (
+      registered.has(wsPath) ||
+      wsPath === "raw/sources/README.md" ||
+      wsPath.endsWith("/.gitkeep")
+    )
+      continue;
+    out.push({
+      code: "UNREGISTERED_RAW_SOURCE",
+      severity: "warning",
+      path: wsPath,
+      message: `Raw source file is not registered in the manifest: ${wsPath}`,
+    });
+  }
+  return out;
 }
 
-function isIgnoredRawSourceFile(workspacePath: string): boolean {
-  return workspacePath === "raw/sources/README.md" || workspacePath.endsWith("/.gitkeep");
-}
-
-async function lintRegisteredSources(
-  workspaceRoot: string,
-  entries: SourceManifestEntry[],
-): Promise<LintIssue[]> {
-  const nested = await Promise.all(
-    entries.map(async (entry) => {
-      const absolutePath = path.join(workspaceRoot, entry.path);
-      let contents: Buffer;
-      try {
-        contents = await readFile(absolutePath);
-      } catch (error) {
-        if (errorCode(error) === "ENOENT") {
-          return [
-            {
-              code: SOURCE_MISSING,
-              severity: "error",
-              path: entry.path,
-              message: `Registered source is missing: ${entry.path}`,
-            } satisfies LintIssue,
-          ];
-        }
-        return [workspaceReadIssue(entry.path)];
-      }
-
-      const actual = createHash("sha256").update(contents).digest("hex");
-      if (actual === entry.sha256) {
-        return [];
-      }
-
-      return [
-        {
-          code: SOURCE_HASH_DRIFT,
-          severity: "error",
-          path: entry.path,
-          message: `Registered source hash changed: ${entry.path}`,
-        } satisfies LintIssue,
-      ];
-    }),
-  );
-
-  return nested.flat();
-}
-
-function workspaceReadIssue(workspacePath: string): LintIssue {
-  return {
-    code: WORKSPACE_READ_FAILED,
-    severity: "error",
-    path: workspacePath,
-    message: `Workspace data could not be read: ${workspacePath}`,
-  };
-}
+const readFailed = (wsPath: string): LintIssue => ({
+  code: WORKSPACE_READ_FAILED,
+  severity: "error",
+  path: wsPath,
+  message: `Workspace data could not be read: ${wsPath}`,
+});
 
 function lintSourceLineage(
   dangling: ReconciliationEdge[],
   entries: SourceManifestEntry[],
 ): LintIssue[] {
-  const paths = new Map(entries.map((entry) => [entry.id, entry.path]));
-  return dangling.map(
-    (edge) =>
-      ({
-        code: SOURCE_LINEAGE_SUSPECTED,
-        severity: "warning",
-        path: paths.get(edge.revisionSourceId) as string,
-        message: `Source ${edge.revisionSourceId} may revise ${edge.priorSourceId}; both were registered as ${edge.original}.`,
-      }) satisfies LintIssue,
-  );
+  const paths = new Map(entries.map((e) => [e.id, e.path]));
+  return dangling.map((edge) => ({
+    code: SOURCE_LINEAGE_SUSPECTED,
+    severity: "warning",
+    path: paths.get(edge.revisionSourceId) as string,
+    message: `Source ${edge.revisionSourceId} may revise ${edge.priorSourceId}; both were registered as ${edge.original}.`,
+  }));
 }
 
 function lintMarkdownFile(file: OkfMarkdownFile): LintIssue[] {
   const issues: LintIssue[] = [];
-  const document = okfDocumentView(file);
-
-  if (file.isReserved && document.type !== undefined) {
+  const { view } = analyzeOkfFile(file);
+  if (file.isReserved && view.type !== undefined) {
     issues.push({
       code: RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
       severity: "error",
@@ -222,7 +226,6 @@ function lintMarkdownFile(file: OkfMarkdownFile): LintIssue[] {
       message: `${file.bundlePath} is reserved and must not define concept frontmatter.`,
     });
   }
-
   if (!file.frontmatter.ok && file.frontmatter.hasFrontmatter) {
     issues.push({
       code: OKF_INVALID_FRONTMATTER,
@@ -231,7 +234,6 @@ function lintMarkdownFile(file: OkfMarkdownFile): LintIssue[] {
       message: file.frontmatter.message,
     });
   }
-
   if (!file.isReserved) {
     if (!file.frontmatter.ok && !file.frontmatter.hasFrontmatter) {
       issues.push({
@@ -241,8 +243,7 @@ function lintMarkdownFile(file: OkfMarkdownFile): LintIssue[] {
         message: `${file.bundlePath} is missing YAML frontmatter.`,
       });
     }
-
-    if (file.frontmatter.ok && document.type === undefined) {
+    if (file.frontmatter.ok && view.type === undefined) {
       issues.push({
         code: OKF_MISSING_TYPE,
         severity: "error",
@@ -251,72 +252,43 @@ function lintMarkdownFile(file: OkfMarkdownFile): LintIssue[] {
       });
     }
   }
-
   return issues;
 }
 
 function lintWikiWarnings(files: OkfMarkdownFile[]): LintIssue[] {
-  const existingConceptIds = new Set(files.map((file) => file.conceptId));
-  const indexedConceptIds = indexMentionedConceptIds(files);
-  return [
-    ...lintBrokenLinks(files, existingConceptIds),
-    ...lintMissingIndexEntries(files, indexedConceptIds),
-  ];
-}
+  const existingIds = new Set(files.map((f) => f.conceptId));
+  const indexed = new Set<string>();
+  const broken: LintIssue[] = [];
 
-function lintBrokenLinks(files: OkfMarkdownFile[], existingConceptIds: Set<string>): LintIssue[] {
-  return files.flatMap((file) =>
-    parseMarkdownLinks(file.markdown).flatMap((link) => {
-      const conceptId = resolveOkfLinkTarget(link.target, file.bundlePath);
-      if (conceptId === undefined || existingConceptIds.has(conceptId)) {
-        return [];
-      }
-
-      return [
-        {
+  for (const file of files) {
+    const analyzed = analyzeOkfFile(file);
+    const isIndex = path.posix.basename(file.bundlePath) === "index.md";
+    for (const link of analyzed.bodyLinks) {
+      const targetId = resolveOkfLinkTarget(link.target, file.bundlePath);
+      if (targetId === undefined) continue;
+      if (isIndex) indexed.add(targetId);
+      if (!existingIds.has(targetId)) {
+        broken.push({
           code: BROKEN_LINK,
           severity: "warning",
           path: file.workspacePath,
-          line: link.line,
+          line: analyzed.bodyStartLine + link.line - 1,
           message: `Markdown link target does not exist: ${link.target}`,
-        } satisfies LintIssue,
-      ];
-    }),
-  );
-}
-
-function lintMissingIndexEntries(
-  files: OkfMarkdownFile[],
-  indexedConceptIds: Set<string>,
-): LintIssue[] {
-  return files.flatMap((file) => {
-    if (file.isReserved || indexedConceptIds.has(file.conceptId)) {
-      return [];
+        });
+      }
     }
+  }
 
-    return [
-      {
+  const missingIndex: LintIssue[] = [];
+  for (const file of files) {
+    if (!file.isReserved && !indexed.has(file.conceptId)) {
+      missingIndex.push({
         code: MISSING_INDEX_ENTRY,
         severity: "warning",
         path: file.workspacePath,
         message: `Concept is not linked from a root or directory index: ${file.workspacePath}`,
-      } satisfies LintIssue,
-    ];
-  });
-}
-
-function indexMentionedConceptIds(files: OkfMarkdownFile[]): Set<string> {
-  const indexed = new Set<string>();
-  for (const file of files) {
-    if (path.posix.basename(file.bundlePath) !== "index.md") {
-      continue;
-    }
-    for (const link of parseMarkdownLinks(file.markdown)) {
-      const conceptId = resolveOkfLinkTarget(link.target, file.bundlePath);
-      if (conceptId !== undefined) {
-        indexed.add(conceptId);
-      }
+      });
     }
   }
-  return indexed;
+  return [...broken, ...missingIndex];
 }

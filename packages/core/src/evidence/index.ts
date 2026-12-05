@@ -11,19 +11,30 @@ import {
 } from "../lineage/index.js";
 import { BROKEN_LINK, type LintIssue, SOURCE_HASH_DRIFT, SOURCE_MISSING } from "../lint/index.js";
 import { type OkfMarkdownFile, scanConcepts } from "../okf/concepts.js";
-import { okfDocumentView } from "../okf/document.js";
+import { analyzeOkfFile, tokenizeFast } from "../okf/document.js";
 import { safeResolveWorkspacePath, toPosixRelativePath } from "../paths/index.js";
 import {
   type CitationIssue,
   type ReadCitation,
   type ReadContent,
   type ReadSection,
+  type ReadWorkspaceResult,
   readWorkspaceDocumentFromSnapshot,
 } from "../read/index.js";
-import type { SearchResultCard } from "../search/index.js";
-import { type SearchWorkspaceResult, searchWorkspaceFromSnapshot } from "../search/index.js";
+import {
+  type SearchResultCard,
+  type SearchWorkspaceResult,
+  searchWorkspaceFromSnapshot,
+} from "../search/index.js";
 import { MANIFEST_INVALID, type SourceManifestEntry } from "../source/index.js";
 
+const evidenceBudgetPresets = {
+  compact: 256_000,
+  standard: 400_000,
+  large: 1_000_000,
+} as const;
+
+export type EvidenceBudgetPreset = keyof typeof evidenceBudgetPresets;
 export type EvidenceCandidate = {
   item: number;
   conceptId: string;
@@ -33,16 +44,12 @@ export type EvidenceCandidate = {
   matchedFields: string[];
   matchReasons: string[];
 };
-
-export type EvidenceBudgetPreset = keyof typeof evidenceBudgetPresets;
-
 export type EvidenceContinuationCue = {
   target: string;
   offset: number;
   limit: number;
   command: string;
 };
-
 export type EvidenceSourcePointer = Pick<
   SourceManifestEntry,
   | "id"
@@ -55,7 +62,6 @@ export type EvidenceSourcePointer = Pick<
   | "title"
   | "reference_concept"
 >;
-
 export type EvidenceReferencePointer = {
   target: string;
   exists: boolean;
@@ -65,19 +71,13 @@ export type EvidenceReferencePointer = {
   sources: EvidenceSourcePointer[];
   citationIssues: CitationIssue[];
 };
-
 export type EvidenceItem = {
   item: number;
   conceptId: string;
   path: string;
   title: string;
   type: string;
-  section?: {
-    sectionId: string;
-    heading: string;
-    headingPath: string[];
-    level: number;
-  };
+  section?: { sectionId: string; heading: string; headingPath: string[]; level: number };
   range: {
     mode: ReadContent["mode"];
     startOffset: number;
@@ -98,25 +98,18 @@ export type EvidenceItem = {
     sources: EvidenceSourcePointer[];
   };
 };
-
-export type EvidenceLimit = {
-  code: string;
-  message: string;
-};
-
+export type EvidenceLimit = { code: string; message: string };
 export type EvidenceWarning = SearchWorkspaceResult["warnings"][number] & {
   line?: number;
   severity?: LintIssue["severity"];
   priority?: HarnessPriority;
 };
-
 export type EvidenceSealCode =
   | typeof REFERENCE_SOURCE_MISSING
   | typeof SOURCE_HASH_DRIFT
   | typeof SOURCE_MISSING
   | typeof CONFIG_INVALID
   | typeof MANIFEST_INVALID;
-
 export type EvidenceSeal = {
   code: EvidenceSealCode;
   sourceId?: string;
@@ -124,16 +117,10 @@ export type EvidenceSeal = {
   sealed: string[];
   basis: string;
 };
-
 export type EvidenceBriefResult = {
   workspaceRoot: string;
   question: string;
-  budget: {
-    preset: EvidenceBudgetPreset;
-    maxChars: number;
-    override: boolean;
-    usedChars: number;
-  };
+  budget: { preset: EvidenceBudgetPreset; maxChars: number; override: boolean; usedChars: number };
   evidence: EvidenceItem[];
   candidates: EvidenceCandidate[];
   seals: EvidenceSeal[];
@@ -141,7 +128,6 @@ export type EvidenceBriefResult = {
   guidance: string[];
   warnings: EvidenceWarning[];
 };
-
 export type PlanEvidenceBriefOptions = {
   workspaceRoot: string;
   question: string;
@@ -149,18 +135,11 @@ export type PlanEvidenceBriefOptions = {
   maxChars?: number | undefined;
 };
 
-const evidenceBudgetPresets = {
-  compact: 256_000,
-  standard: 400_000,
-  large: 1_000_000,
-} as const;
-
 const INVALID_EVIDENCE_BUDGET = "INVALID_EVIDENCE_BUDGET" as const;
 export const EVIDENCE_WORKSPACE_BLOCKED = "EVIDENCE_WORKSPACE_BLOCKED" as const;
 
 class EvidenceBudgetError extends Error {
   readonly code = INVALID_EVIDENCE_BUDGET;
-
   constructor(
     message: string,
     readonly details: Record<string, unknown> = {},
@@ -172,16 +151,14 @@ class EvidenceBudgetError extends Error {
 
 class EvidenceWorkspaceBlockedError extends Error {
   readonly code = EVIDENCE_WORKSPACE_BLOCKED;
-
   constructor(readonly details: Record<string, unknown>) {
     super("OKF conformance is blocked; evidence cannot be prepared from this wiki.");
     this.name = "EvidenceWorkspaceBlockedError";
   }
 }
 
-const maxEvidenceItems = 3;
-const defaultEvidenceBudgetPreset: EvidenceBudgetPreset = "standard";
-const evidenceRiskCodes = new Set([
+const MAX_EVIDENCE_ITEMS = 3;
+const RISK_CODES = new Set<string>([
   BROKEN_LINK,
   CONFIG_INVALID,
   REFERENCE_SOURCE_MISSING,
@@ -189,7 +166,7 @@ const evidenceRiskCodes = new Set([
   SOURCE_MISSING,
   "UNREGISTERED_RAW_SOURCE",
 ]);
-const stopWords = new Set([
+const SECTION_STOP_WORDS = new Set([
   "a",
   "an",
   "and",
@@ -208,7 +185,7 @@ export async function planEvidenceBrief(
   options: PlanEvidenceBriefOptions,
 ): Promise<EvidenceBriefResult> {
   const workspaceRoot = path.resolve(options.workspaceRoot);
-  const budget = resolveEvidenceBudget(options);
+  const budget = resolveBudget(options);
   const snapshot = await readWorkspaceSnapshot(workspaceRoot);
   assertSnapshotScannable(snapshot);
   const { check } = await runCheckPipeline(snapshot);
@@ -217,44 +194,27 @@ export async function planEvidenceBrief(
       okfConformanceFindings: check.okfConformance.findings,
     });
   }
-  const riskWarnings = evidenceRiskWarnings(check);
-  const unanchoredWarnings = riskWarnings.filter(
-    (
-      warning,
-    ): warning is EvidenceWarning & {
-      code: typeof CONFIG_INVALID | typeof MANIFEST_INVALID;
-    } => warning.code === CONFIG_INVALID || warning.code === MANIFEST_INVALID,
+
+  const riskWarnings = collectRiskWarnings(check);
+  const unanchored = riskWarnings.filter(
+    (w): w is EvidenceWarning & { code: typeof CONFIG_INVALID | typeof MANIFEST_INVALID } =>
+      w.code === CONFIG_INVALID || w.code === MANIFEST_INVALID,
   );
-  if (unanchoredWarnings.length > 0) {
+  if (unanchored.length > 0) {
     const files =
       snapshot.config === undefined
         ? snapshot.bundleRoot === undefined
           ? await discoverBundleFiles(workspaceRoot)
-          : (
-              await scanConcepts(workspaceRoot, {
-                okf: { bundle_root: snapshot.bundleRoot },
-              })
-            ).files
+          : (await scanConcepts(workspaceRoot, { okf: { bundle_root: snapshot.bundleRoot } })).files
         : snapshot.files;
-    const sealed = [
-      ...new Set(files.filter((file) => !file.isReserved).map((file) => file.conceptId)),
-    ].sort();
+    const sealed = [...new Set(files.filter((f) => !f.isReserved).map((f) => f.conceptId))].sort();
     return {
       workspaceRoot,
       question: options.question,
-      budget: {
-        preset: budget.preset,
-        maxChars: budget.maxChars,
-        override: budget.override,
-        usedChars: 0,
-      },
+      budget: { ...budget, usedChars: 0 },
       evidence: [],
       candidates: [],
-      seals: unanchoredWarnings.map((warning) => ({
-        code: warning.code,
-        sealed,
-        basis: warning.message,
-      })),
+      seals: unanchored.map((w) => ({ code: w.code, sealed, basis: w.message })),
       limits: [],
       guidance: [
         "Treat this as a successful withheld-evidence result, not a command failure.",
@@ -263,47 +223,120 @@ export async function planEvidenceBrief(
       warnings: riskWarnings,
     };
   }
-  const graph = await buildWorkspaceGraphDataFromSnapshot(snapshot);
-  const seals = evidenceSeals(riskWarnings, snapshot, graph);
-  const sealedConceptIds = new Set(seals.flatMap((seal) => seal.sealed));
-  const search = searchWorkspaceFromSnapshot(
-    snapshot,
-    { query: options.question },
-    sealedConceptIds,
-  );
-  const availableResults = search.results;
-  const evidenceResults = availableResults.slice(0, maxEvidenceItems);
-  const candidates = availableResults.slice(maxEvidenceItems).map((result, index) => ({
-    item: maxEvidenceItems + index + 1,
-    conceptId: result.conceptId,
-    path: result.path,
-    title: result.title,
-    type: result.type,
-    matchedFields: result.matchedFields,
-    matchReasons: candidateMatchReasons(result),
-  }));
-  const evidence = await evidenceItemsForResults(
-    snapshot,
-    options.question,
-    evidenceResults,
-    budget.maxChars,
-  );
-  const usedChars = evidence.reduce((total, item) => total + item.range.returnedChars, 0);
-  const truncated = evidence.some((item) => item.range.truncated);
 
+  const graph = await buildWorkspaceGraphDataFromSnapshot(snapshot);
+  const seals = buildSeals(riskWarnings, snapshot, graph);
+  const sealedIds = new Set(seals.flatMap((s) => s.sealed));
+  const search = searchWorkspaceFromSnapshot(snapshot, { query: options.question }, sealedIds);
+  const selected = search.results.slice(0, MAX_EVIDENCE_ITEMS);
+  const candidates = search.results.slice(MAX_EVIDENCE_ITEMS).map((r, i) => ({
+    item: MAX_EVIDENCE_ITEMS + i + 1,
+    conceptId: r.conceptId,
+    path: r.path,
+    title: r.title,
+    type: r.type,
+    matchedFields: r.matchedFields,
+    matchReasons: [...new Set(r.scoreBreakdown.map((x) => x.reason))],
+  }));
+
+  const fileByConceptId = new Map(snapshot.files.map((f) => [f.conceptId, f]));
+  const refReadCache = new Map<string, Promise<ReadWorkspaceResult>>();
+  const evidence: EvidenceItem[] = [];
+  let remainingChars = budget.maxChars;
+  const qLower = options.question.trim().toLowerCase();
+  const qTokens = [...tokenizeFast(qLower, SECTION_STOP_WORDS)].filter((t) => t.length > 1);
+
+  for (let i = 0; i < selected.length; i += 1) {
+    if (remainingChars <= 0) break;
+    const card = selected[i] as SearchResultCard;
+    const excerptLimit = Math.ceil(remainingChars / (selected.length - i));
+    const docRead = await readWorkspaceDocumentFromSnapshot(snapshot, { target: card.conceptId });
+    const rawFile = fileByConceptId.get(card.conceptId);
+    const fullBody = rawFile ? analyzeOkfFile(rawFile).view.body : docRead.content.text;
+    const excerptChoice = selectExcerptInMemory(
+      fullBody,
+      docRead.availableSections,
+      qLower,
+      qTokens,
+      excerptLimit,
+    );
+    const range: EvidenceItem["range"] = {
+      mode: excerptChoice.mode,
+      startOffset: excerptChoice.startOffset,
+      endOffset: excerptChoice.endOffset,
+      contentLength: fullBody.length,
+      returnedChars: excerptChoice.text.length,
+      truncated:
+        excerptChoice.mode === "section" ? false : excerptChoice.endOffset < fullBody.length,
+    };
+    const provenance = await buildProvenance(snapshot, docRead, refReadCache);
+    const reasons = new Set(card.scoreBreakdown.map((x) => x.reason));
+    for (const r of excerptChoice.reasons) reasons.add(r);
+    if (excerptChoice.mode === "range") reasons.add("bounded range fallback");
+
+    const readLimit = Math.max(1, excerptLimit);
+    const sq = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
+    const item: EvidenceItem = {
+      item: evidence.length + 1,
+      conceptId: card.conceptId,
+      path: card.path,
+      title: card.title,
+      type: card.type,
+      ...(excerptChoice.section === undefined
+        ? {}
+        : {
+            section: {
+              sectionId: excerptChoice.section.sectionId,
+              heading: excerptChoice.section.heading,
+              headingPath: excerptChoice.section.headingPath,
+              level: excerptChoice.section.level,
+            },
+          }),
+      range,
+      continuationCues: range.truncated
+        ? [
+            {
+              target: card.conceptId,
+              offset: range.endOffset,
+              limit: readLimit,
+              command: `okfh read --workspace ${sq(snapshot.workspaceRoot)} --offset ${range.endOffset} --limit ${readLimit} --json -- ${sq(card.conceptId)}`,
+            },
+          ]
+        : [],
+      excerpt: excerptChoice.text,
+      matchedFields: card.matchedFields,
+      matchReasons: [...reasons],
+      provenance,
+    };
+    evidence.push(item);
+    remainingChars = Math.max(0, remainingChars - range.returnedChars);
+  }
+
+  const usedChars = evidence.reduce((sum, item) => sum + item.range.returnedChars, 0);
+  const truncated = evidence.some((item) => item.range.truncated);
   return {
     workspaceRoot,
     question: options.question,
-    budget: {
-      preset: budget.preset,
-      maxChars: budget.maxChars,
-      override: budget.override,
-      usedChars,
-    },
+    budget: { ...budget, usedChars },
     evidence,
     candidates,
     seals,
-    limits: evidenceLimits(search.totalMatches, truncated),
+    limits:
+      search.totalMatches === 0
+        ? [
+            {
+              code: "NO_MATCHES",
+              message: "No synthesized wiki concept documents matched the question.",
+            },
+          ]
+        : truncated
+          ? [
+              {
+                code: "EVIDENCE_TRUNCATED",
+                message: "One or more evidence items were truncated to fit the character budget.",
+              },
+            ]
+          : [],
     guidance:
       search.totalMatches === 0
         ? [
@@ -311,7 +344,7 @@ export async function planEvidenceBrief(
             "Disclose that the synthesized wiki has no evidence for the question unless the user asks to broaden the search.",
             "On that disclosure you may offer to write the answer back into the synthesized wiki as one concept page. The offer is ephemeral: write nothing without an explicit yes.",
           ]
-        : availableResults.length === 0
+        : search.results.length === 0
           ? [
               "Treat this as a successful withheld-evidence result, not a command failure.",
               "Do not answer from documents named by a seal.",
@@ -327,185 +360,129 @@ export async function planEvidenceBrief(
   };
 }
 
-async function discoverBundleFiles(workspaceRoot: string): Promise<OkfMarkdownFile[]> {
-  try {
-    const workspace = await safeResolveWorkspacePath(workspaceRoot, ".");
-    const bundleRoot = await findBundleRoot(workspace.absolutePath);
-    if (bundleRoot === undefined) {
-      return [];
-    }
-    return (
-      await scanConcepts(workspace.workspaceRoot, {
-        okf: { bundle_root: toPosixRelativePath(workspace.workspaceRoot, bundleRoot) || "." },
-      })
-    ).files.sort((left, right) => left.workspacePath.localeCompare(right.workspacePath));
-  } catch {
-    return [];
-  }
-}
-
-type BundleRootCandidate = {
-  directory: string;
-  depth: number;
-  categories: number;
-};
-
-const nonBundleDirectories = new Set(["node_modules", "raw"]);
-
-/**
- * Guesses the bundle root of a workspace whose config cannot be read. Every directory
- * holding an index is a candidate; the one indexing the most category directories wins,
- * and a shallower directory breaks ties, so a container that merely holds an index of
- * its own does not outrank the bundle nested inside it.
- */
-async function findBundleRoot(directory: string): Promise<string | undefined> {
-  const candidates = await collectBundleRootCandidates(directory, 0);
-  return candidates.sort(
-    (left, right) =>
-      right.categories - left.categories ||
-      left.depth - right.depth ||
-      left.directory.localeCompare(right.directory),
-  )[0]?.directory;
-}
-
-async function collectBundleRootCandidates(
-  directory: string,
-  depth: number,
-): Promise<BundleRootCandidate[]> {
-  try {
-    const entries = await readdir(directory, { withFileTypes: true });
-    const subdirectories = entries.filter(
-      (entry) =>
-        entry.isDirectory() && !entry.name.startsWith(".") && !nonBundleDirectories.has(entry.name),
-    );
-    const nested = (
-      await Promise.all(
-        subdirectories.map((entry) =>
-          collectBundleRootCandidates(path.join(directory, entry.name), depth + 1),
-        ),
-      )
-    ).flat();
-    if (!entries.some((entry) => entry.isFile() && entry.name === "index.md")) {
-      return nested;
-    }
-    const categories = nested.filter(
-      (candidate) => path.dirname(candidate.directory) === directory,
-    ).length;
-    return [{ directory, depth, categories }, ...nested];
-  } catch {
-    return [];
-  }
-}
-
-async function evidenceItemsForResults(
-  snapshot: WorkspaceSnapshot,
-  question: string,
-  results: SearchResultCard[],
-  maxChars: number,
-): Promise<EvidenceItem[]> {
-  const evidence: EvidenceItem[] = [];
-  let remainingChars = maxChars;
-  for (const [index, result] of results.entries()) {
-    const remainingItems = results.length - index;
-    const itemLimit = Math.ceil(remainingChars / remainingItems);
-    const item = await evidenceItemForResult(snapshot, question, result, index, itemLimit);
-    evidence.push(item);
-    remainingChars = Math.max(0, remainingChars - item.range.returnedChars);
-  }
-  return evidence;
-}
-
-async function evidenceItemForResult(
-  snapshot: WorkspaceSnapshot,
-  question: string,
-  result: SearchResultCard,
-  index: number,
-  excerptLimit: number,
-): Promise<EvidenceItem> {
-  const document = await readWorkspaceDocumentFromSnapshot(snapshot, {
-    target: result.conceptId,
+function selectExcerptInMemory(
+  body: string,
+  allSections: ReadSection[],
+  qLower: string,
+  qTokens: readonly string[],
+  limit: number,
+): {
+  text: string;
+  startOffset: number;
+  endOffset: number;
+  mode: ReadContent["mode"];
+  section?: ReadSection;
+  reasons: string[];
+} {
+  const sections = allSections.filter((s) => {
+    const h = s.heading.toLowerCase();
+    return h !== "citations" && h !== "references";
   });
-  const selected = await selectEvidenceExcerpt(
-    snapshot,
-    question,
-    result.conceptId,
-    document,
-    excerptLimit,
-  );
-  const range = rangeFromContent(selected.read.content);
-  const provenance = await evidenceProvenance(snapshot, selected.read);
-  const item: EvidenceItem = {
-    item: index + 1,
-    conceptId: result.conceptId,
-    path: result.path,
-    title: result.title,
-    type: result.type,
-    range,
-    continuationCues: continuationCuesForRange(
-      snapshot.workspaceRoot,
-      result.conceptId,
-      range,
-      excerptLimit,
-    ),
-    excerpt: selected.read.content.text,
-    matchedFields: result.matchedFields,
-    matchReasons: evidenceMatchReasons(result, selected.matchReasons, selected.read.content.mode),
-    provenance,
-  };
-  if (selected.section !== undefined) {
-    item.section = {
-      sectionId: selected.section.sectionId,
-      heading: selected.section.heading,
-      headingPath: selected.section.headingPath,
-      level: selected.section.level,
+  if (sections.length === 0) {
+    const end = Math.min(body.length, limit);
+    return {
+      text: body.slice(0, end),
+      startOffset: 0,
+      endOffset: end,
+      mode: "range",
+      reasons: ["bounded range fallback"],
     };
   }
-  return item;
+
+  let bestSec = sections[0] as ReadSection;
+  let bestScore = -1;
+  let bestReasons: string[] = [];
+  let bestEnd = 0;
+  let bestMode: ReadContent["mode"] = "section";
+  let bestText = "";
+
+  for (const sec of sections) {
+    const fits = sec.endOffset - sec.startOffset <= limit;
+    const end = fits ? sec.endOffset : Math.min(body.length, sec.startOffset + limit);
+    const text = body.slice(sec.startOffset, end);
+    const headingLower = sec.headingPath.join(" ").toLowerCase();
+    const textLower = text.toLowerCase();
+    const hTokens = tokenizeFast(headingLower, SECTION_STOP_WORDS);
+    const bTokens = tokenizeFast(textLower, SECTION_STOP_WORDS);
+    const reasons = new Set<string>();
+    let score = 0;
+    if (qLower.length > 0 && headingLower.includes(qLower)) {
+      score += 20;
+      reasons.add(`section heading match: ${sec.heading}`);
+    }
+    if (qLower.length > 0 && textLower.includes(qLower)) {
+      score += 10;
+      reasons.add(`section body match: ${sec.heading}`);
+    }
+    for (const tok of qTokens) {
+      if (hTokens.has(tok)) {
+        score += 3;
+        reasons.add(`section heading match: ${sec.heading}`);
+      }
+      if (bTokens.has(tok)) {
+        score += 1;
+        reasons.add(`section body match: ${sec.heading}`);
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestSec = sec;
+      bestReasons = [...reasons];
+      bestEnd = end;
+      bestMode = fits ? "section" : "range";
+      bestText = text;
+    }
+  }
+  return {
+    text: bestText,
+    startOffset: bestSec.startOffset,
+    endOffset: bestEnd,
+    mode: bestMode,
+    section: bestSec,
+    reasons: bestReasons,
+  };
 }
 
-async function evidenceProvenance(
+async function buildProvenance(
   snapshot: WorkspaceSnapshot,
-  read: Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>,
+  read: ReadWorkspaceResult,
+  refCache: Map<string, Promise<ReadWorkspaceResult>>,
 ): Promise<EvidenceItem["provenance"]> {
+  const refCitations = read.citations.filter(
+    (c): c is Extract<ReadCitation, { kind: "reference" }> => c.kind === "reference",
+  );
   const references = await Promise.all(
-    read.citations
-      .filter((citation): citation is Extract<ReadCitation, { kind: "reference" }> => {
-        return citation.kind === "reference";
-      })
-      .map(async (citation): Promise<EvidenceReferencePointer> => {
-        const base = {
-          target: citation.target,
-          exists: citation.exists,
-          line: citation.line,
-          ...(citation.conceptId === undefined ? {} : { conceptId: citation.conceptId }),
-        };
-        if (!citation.exists || citation.conceptId === undefined) {
-          return { ...base, sourceIds: [], sources: [], citationIssues: [] };
-        }
-
-        const reference = await readWorkspaceDocumentFromSnapshot(snapshot, {
-          target: citation.conceptId,
-        });
-        const sources = sourcePointersFromRead(reference);
-        return {
-          ...base,
-          sourceIds: sourceIdsFromRead(reference),
-          sources,
-          citationIssues: reference.citationIssues,
-        };
-      }),
+    refCitations.map(async (cit): Promise<EvidenceReferencePointer> => {
+      const base = {
+        target: cit.target,
+        exists: cit.exists,
+        line: cit.line,
+        ...(cit.conceptId === undefined ? {} : { conceptId: cit.conceptId }),
+      };
+      if (!cit.exists || cit.conceptId === undefined) {
+        return { ...base, sourceIds: [], sources: [], citationIssues: [] };
+      }
+      let promise = refCache.get(cit.conceptId);
+      if (!promise) {
+        promise = readWorkspaceDocumentFromSnapshot(snapshot, { target: cit.conceptId });
+        refCache.set(cit.conceptId, promise);
+      }
+      const refRead = await promise;
+      return {
+        ...base,
+        sourceIds: sourceIdsOf(refRead),
+        sources: sourcePointersOf(refRead),
+        citationIssues: refRead.citationIssues,
+      };
+    }),
   );
   const sources = dedupeSources([
-    ...sourcePointersFromRead(read),
-    ...references.flatMap((reference) => reference.sources),
+    ...sourcePointersOf(read),
+    ...references.flatMap((r) => r.sources),
   ]);
   const sourceIds = [
-    ...new Set([
-      ...sourceIdsFromRead(read),
-      ...references.flatMap((reference) => reference.sourceIds),
-    ]),
+    ...new Set([...sourceIdsOf(read), ...references.flatMap((r) => r.sourceIds)]),
   ].sort();
-
   return {
     citations: read.citations,
     citationIssues: read.citationIssues,
@@ -515,363 +492,178 @@ async function evidenceProvenance(
   };
 }
 
-function sourceIdsFromRead(
-  read: Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>,
-): string[] {
-  const sourceIds = new Set<string>();
-  if (read.source !== undefined) {
-    sourceIds.add(read.source.id);
+function sourceIdsOf(read: ReadWorkspaceResult): string[] {
+  const ids = new Set<string>();
+  if (read.source !== undefined) ids.add(read.source.id);
+  for (const c of read.citations) if (c.kind === "source") ids.add(c.sourceId);
+  return [...ids].sort();
+}
+
+function sourcePointersOf(read: ReadWorkspaceResult): EvidenceSourcePointer[] {
+  const list: EvidenceSourcePointer[] = [];
+  if (read.source !== undefined) list.push(toPointer(read.source));
+  for (const c of read.citations) {
+    if (c.kind === "source" && c.source !== undefined) list.push(toPointer(c.source));
   }
-  for (const citation of read.citations) {
-    if (citation.kind === "source") {
-      sourceIds.add(citation.sourceId);
-    }
-  }
-  return [...sourceIds].sort();
+  return dedupeSources(list);
 }
 
-function sourcePointersFromRead(
-  read: Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>,
-): EvidenceSourcePointer[] {
-  return dedupeSources([
-    ...(read.source === undefined ? [] : [sourcePointer(read.source)]),
-    ...read.citations.flatMap((citation) =>
-      citation.kind === "source" && citation.source !== undefined
-        ? [sourcePointer(citation.source)]
-        : [],
-    ),
-  ]);
-}
+const dedupeSources = (sources: EvidenceSourcePointer[]): EvidenceSourcePointer[] =>
+  [...new Map(sources.map((s) => [s.id, s])).values()].sort((a, b) => a.id.localeCompare(b.id));
 
-function dedupeSources(sources: EvidenceSourcePointer[]): EvidenceSourcePointer[] {
-  return [...new Map(sources.map((source) => [source.id, source])).values()].sort((left, right) =>
-    left.id.localeCompare(right.id),
-  );
-}
+const toPointer = (s: SourceManifestEntry): EvidenceSourcePointer => ({
+  id: s.id,
+  kind: s.kind,
+  original: s.original,
+  path: s.path,
+  sha256: s.sha256,
+  added_at: s.added_at,
+  ...(s.mime === undefined ? {} : { mime: s.mime }),
+  ...(s.title === undefined ? {} : { title: s.title }),
+  ...(s.reference_concept === undefined ? {} : { reference_concept: s.reference_concept }),
+});
 
-function sourcePointer(source: SourceManifestEntry): EvidenceSourcePointer {
-  return {
-    id: source.id,
-    kind: source.kind,
-    original: source.original,
-    path: source.path,
-    sha256: source.sha256,
-    added_at: source.added_at,
-    ...(source.mime === undefined ? {} : { mime: source.mime }),
-    ...(source.title === undefined ? {} : { title: source.title }),
-    ...(source.reference_concept === undefined
-      ? {}
-      : { reference_concept: source.reference_concept }),
-  };
-}
-
-async function selectEvidenceExcerpt(
-  snapshot: WorkspaceSnapshot,
-  question: string,
-  target: string,
-  document: Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>,
-  excerptLimit: number,
-): Promise<{
-  read: Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>;
-  section?: ReadSection;
-  matchReasons: string[];
-}> {
-  const sections = document.availableSections.filter((section) => isEvidenceSection(section));
-  if (sections.length === 0) {
-    return {
-      read: await readWorkspaceDocumentFromSnapshot(snapshot, {
-        target,
-        offset: 0,
-        limit: excerptLimit,
-      }),
-      matchReasons: ["bounded range fallback"],
-    };
-  }
-
-  const sectionReads = await Promise.all(
-    sections.map(async (section) => ({
-      section,
-      read: await readWorkspaceDocumentFromSnapshot(
-        snapshot,
-        section.endOffset - section.startOffset <= excerptLimit
-          ? { target, sectionId: section.sectionId }
-          : { target, offset: section.startOffset, limit: excerptLimit },
-      ),
-    })),
-  );
-  const rankedSectionReads = sectionReads
-    .map((entry) => ({
-      ...entry,
-      match: sectionMatch(question, entry.section, entry.read.content.text),
-    }))
-    .sort(
-      (left, right) =>
-        right.match.score - left.match.score ||
-        left.section.startOffset - right.section.startOffset,
-    );
-  const best = rankedSectionReads[0];
-  if (best === undefined) {
-    return {
-      read: await readWorkspaceDocumentFromSnapshot(snapshot, {
-        target,
-        offset: 0,
-        limit: excerptLimit,
-      }),
-      matchReasons: ["bounded range fallback"],
-    };
-  }
-
-  return { read: best.read, section: best.section, matchReasons: best.match.reasons };
-}
-
-function candidateMatchReasons(result: SearchResultCard): string[] {
-  return [...new Set(result.scoreBreakdown.map((item) => item.reason))];
-}
-
-function evidenceMatchReasons(
-  result: SearchResultCard,
-  sectionReasons: string[],
-  mode: ReadContent["mode"],
-): string[] {
-  const reasons = new Set(candidateMatchReasons(result));
-  for (const reason of sectionReasons) {
-    reasons.add(reason);
-  }
-  if (mode === "range") {
-    reasons.add("bounded range fallback");
-  }
-  return [...reasons];
-}
-
-function rangeFromContent(content: ReadContent): EvidenceItem["range"] {
-  return {
-    mode: content.mode,
-    startOffset: content.startOffset,
-    endOffset: content.endOffset,
-    contentLength: content.contentLength,
-    returnedChars: content.returnedChars,
-    truncated: content.mode === "section" ? false : content.truncated,
-  };
-}
-
-function continuationCuesForRange(
-  workspaceRoot: string,
-  target: string,
-  range: EvidenceItem["range"],
-  limit: number,
-): EvidenceContinuationCue[] {
-  if (!range.truncated) {
-    return [];
-  }
-  const readLimit = Math.max(1, limit);
-  return [
-    {
-      target,
-      offset: range.endOffset,
-      limit: readLimit,
-      command: `okfh read --workspace ${shellQuote(workspaceRoot)} --offset ${range.endOffset} --limit ${readLimit} --json -- ${shellQuote(target)}`,
-    },
-  ];
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function evidenceLimits(totalMatches: number, truncated: boolean): EvidenceLimit[] {
-  if (totalMatches === 0) {
-    return [
-      {
-        code: "NO_MATCHES",
-        message: "No synthesized wiki concept documents matched the question.",
-      },
-    ];
-  }
-  return truncated
-    ? [
-        {
-          code: "EVIDENCE_TRUNCATED",
-          message: "One or more evidence items were truncated to fit the character budget.",
-        },
-      ]
-    : [];
-}
-
-function evidenceSeals(
+function buildSeals(
   warnings: EvidenceWarning[],
   snapshot: WorkspaceSnapshot,
   graph: GraphBacklinksData,
 ): EvidenceSeal[] {
-  const linkedPathsBySource = new Map<string, Set<string>>(
-    [...snapshot.referencePathsBySource].map(([sourceId, paths]) => [sourceId, new Set(paths)]),
+  const linkedBySource = new Map<string, Set<string>>(
+    [...snapshot.referencePathsBySource].map(([id, paths]) => [id, new Set(paths)]),
   );
   for (const file of snapshot.files) {
-    for (const sourceId of okfDocumentView(file).sourceIds) {
-      const paths = linkedPathsBySource.get(sourceId) ?? new Set<string>();
-      paths.add(file.workspacePath);
-      linkedPathsBySource.set(sourceId, paths);
+    if (file.isReserved) continue;
+    for (const sourceId of analyzeOkfFile(file).allDirectSourceIds) {
+      const set = linkedBySource.get(sourceId) ?? new Set<string>();
+      set.add(file.workspacePath);
+      linkedBySource.set(sourceId, set);
     }
   }
-  const conceptIdByPath = new Map(graph.nodes.map((node) => [node.path, node.id]));
+  const idByPath = new Map(graph.nodes.map((n) => [n.path, n.id]));
+  const mkSeal = (
+    code: EvidenceSealCode,
+    basis: string,
+    sourceId: string,
+    sourcePath: string | undefined,
+    paths: Set<string>,
+  ): EvidenceSeal => {
+    const anchorIds = new Set(
+      [...paths].map((p) => idByPath.get(p)).filter((id): id is string => id !== undefined),
+    );
+    const sealed = new Set(anchorIds);
+    for (const edge of graph.edges) {
+      if (edge.kind === "citation" && anchorIds.has(edge.to)) sealed.add(edge.from);
+    }
+    return {
+      code,
+      sourceId,
+      ...(sourcePath === undefined ? {} : { sourcePath }),
+      sealed: [...sealed].sort(),
+      basis,
+    };
+  };
 
   return warnings
-    .flatMap((warning): EvidenceSeal[] => {
-      if (warning.code === SOURCE_MISSING || warning.code === SOURCE_HASH_DRIFT) {
-        const source = snapshot.manifestEntries.find((entry) => entry.path === warning.path);
-        return source === undefined
+    .flatMap((w): EvidenceSeal[] => {
+      if (w.code === SOURCE_MISSING || w.code === SOURCE_HASH_DRIFT) {
+        const src = snapshot.manifestEntries.find((e) => e.path === w.path);
+        return src === undefined
           ? []
-          : [
-              sealForReferencePaths(
-                warning.code,
-                warning,
-                source.id,
-                source.path,
-                linkedPathsBySource.get(source.id) ?? new Set(),
-                conceptIdByPath,
-                graph,
-              ),
-            ];
+          : [mkSeal(w.code, w.message, src.id, src.path, linkedBySource.get(src.id) ?? new Set())];
       }
-      if (warning.code !== REFERENCE_SOURCE_MISSING || warning.path === undefined) {
-        return [];
+      if (w.code === REFERENCE_SOURCE_MISSING && w.path !== undefined) {
+        return snapshot.referenceLinks
+          .filter((l) => l.referencePath === w.path)
+          .map((l) =>
+            mkSeal(
+              REFERENCE_SOURCE_MISSING,
+              w.message,
+              l.sourceId,
+              undefined,
+              new Set([l.referencePath]),
+            ),
+          );
       }
-      return snapshot.referenceLinks
-        .filter((link) => link.referencePath === warning.path)
-        .map((link) =>
-          sealForReferencePaths(
-            REFERENCE_SOURCE_MISSING,
-            warning,
-            link.sourceId,
-            undefined,
-            new Set([link.referencePath]),
-            conceptIdByPath,
-            graph,
-          ),
-        );
+      return [];
     })
     .sort(
-      (left, right) =>
-        left.code.localeCompare(right.code) ||
-        (left.sourceId ?? "").localeCompare(right.sourceId ?? ""),
+      (a, b) => a.code.localeCompare(b.code) || (a.sourceId ?? "").localeCompare(b.sourceId ?? ""),
     );
 }
 
-function sealForReferencePaths(
-  code: EvidenceSealCode,
-  warning: EvidenceWarning,
-  sourceId: string,
-  sourcePath: string | undefined,
-  referencePaths: Set<string>,
-  conceptIdByPath: Map<string, string>,
-  graph: GraphBacklinksData,
-): EvidenceSeal {
-  const referenceIds = new Set(
-    [...referencePaths]
-      .map((referencePath) => conceptIdByPath.get(referencePath))
-      .filter((conceptId): conceptId is string => conceptId !== undefined),
-  );
-  const sealed = new Set(referenceIds);
-  for (const edge of graph.edges) {
-    if (edge.kind === "citation" && referenceIds.has(edge.to)) {
-      sealed.add(edge.from);
-    }
-  }
-  return {
-    code,
-    sourceId,
-    ...(sourcePath === undefined ? {} : { sourcePath }),
-    sealed: [...sealed].sort(),
-    basis: warning.message,
-  };
-}
-
-function evidenceRiskWarnings(check: CheckResult): EvidenceWarning[] {
+function collectRiskWarnings(check: CheckResult): EvidenceWarning[] {
   return (Object.entries(check.harnessLint.findings) as Array<[HarnessPriority, LintIssue[]]>)
-    .flatMap(([priority, findings]) =>
-      findings.filter(isEvidenceRisk).map((finding) => ({
-        code: finding.code,
-        message: finding.message,
-        ...(finding.path === undefined ? {} : { path: finding.path }),
-        ...(finding.line === undefined ? {} : { line: finding.line }),
-        severity: finding.severity,
-        priority,
-      })),
+    .flatMap(([priority, list]) =>
+      list
+        .filter((i) => i.code.startsWith("MANIFEST_") || RISK_CODES.has(i.code))
+        .map((f) => ({
+          code: f.code,
+          message: f.message,
+          ...(f.path === undefined ? {} : { path: f.path }),
+          ...(f.line === undefined ? {} : { line: f.line }),
+          severity: f.severity,
+          priority,
+        })),
     )
-    .sort((left, right) => left.code.localeCompare(right.code));
+    .sort((a, b) => a.code.localeCompare(b.code));
 }
 
-function isEvidenceRisk(issue: LintIssue): boolean {
-  return issue.code.startsWith("MANIFEST_") || evidenceRiskCodes.has(issue.code);
-}
-
-function resolveEvidenceBudget(options: PlanEvidenceBriefOptions): {
+function resolveBudget(options: PlanEvidenceBriefOptions): {
   preset: EvidenceBudgetPreset;
   maxChars: number;
   override: boolean;
 } {
-  const preset = options.budget ?? defaultEvidenceBudgetPreset;
-  const presetMaxChars = evidenceBudgetPresets[preset];
-  if (presetMaxChars === undefined) {
-    throw new EvidenceBudgetError(`Unknown evidence budget preset: ${String(preset)}`, {
-      preset,
-    });
+  const preset = options.budget ?? "standard";
+  const presetMax = evidenceBudgetPresets[preset];
+  if (presetMax === undefined) {
+    throw new EvidenceBudgetError(`Unknown evidence budget preset: ${String(preset)}`, { preset });
   }
-  const maxChars = options.maxChars ?? presetMaxChars;
+  const maxChars = options.maxChars ?? presetMax;
   if (!Number.isFinite(maxChars) || maxChars < 1) {
     throw new EvidenceBudgetError("Evidence max characters must be a positive integer.", {
       maxChars,
     });
   }
-  return {
-    preset,
-    maxChars: Math.trunc(maxChars),
-    override: options.maxChars !== undefined,
-  };
+  return { preset, maxChars: Math.trunc(maxChars), override: options.maxChars !== undefined };
 }
 
-function isEvidenceSection(section: ReadSection): boolean {
-  return !["citations", "references"].includes(section.heading.toLocaleLowerCase());
+async function discoverBundleFiles(workspaceRoot: string): Promise<OkfMarkdownFile[]> {
+  try {
+    const ws = await safeResolveWorkspacePath(workspaceRoot, ".");
+    const candidates = await collectBundleCandidates(ws.absolutePath, 0);
+    const best = candidates.sort(
+      (a, b) => b.categories - a.categories || a.depth - b.depth || a.dir.localeCompare(b.dir),
+    )[0]?.dir;
+    if (best === undefined) return [];
+    return (
+      await scanConcepts(ws.workspaceRoot, {
+        okf: { bundle_root: toPosixRelativePath(ws.workspaceRoot, best) || "." },
+      })
+    ).files.sort((a, b) => a.workspacePath.localeCompare(b.workspacePath));
+  } catch {
+    return [];
+  }
 }
 
-function sectionMatch(
-  question: string,
-  section: ReadSection,
-  text: string,
-): { score: number; reasons: string[] } {
-  const phrase = question.trim().toLocaleLowerCase();
-  const heading = section.headingPath.join(" ").toLocaleLowerCase();
-  const body = text.toLocaleLowerCase();
-  const tokens = tokenize(question);
-  const headingTokens = tokenize(heading);
-  const bodyTokens = tokenize(body);
-  const reasons = new Set<string>();
-  let score = 0;
-  if (phrase.length > 0 && heading.includes(phrase)) {
-    score += 20;
-    reasons.add(`section heading match: ${section.heading}`);
+async function collectBundleCandidates(
+  dir: string,
+  depth: number,
+): Promise<Array<{ dir: string; depth: number; categories: number }>> {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const subdirs = entries.filter(
+      (e) =>
+        e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules" && e.name !== "raw",
+    );
+    const nested = (
+      await Promise.all(
+        subdirs.map((e) => collectBundleCandidates(path.join(dir, e.name), depth + 1)),
+      )
+    ).flat();
+    if (!entries.some((e) => e.isFile() && e.name === "index.md")) return nested;
+    const categories = nested.filter((c) => path.dirname(c.dir) === dir).length;
+    return [{ dir, depth, categories }, ...nested];
+  } catch {
+    return [];
   }
-  if (phrase.length > 0 && body.includes(phrase)) {
-    score += 10;
-    reasons.add(`section body match: ${section.heading}`);
-  }
-  for (const token of tokens) {
-    if (headingTokens.has(token)) {
-      score += 3;
-      reasons.add(`section heading match: ${section.heading}`);
-    }
-    if (bodyTokens.has(token)) {
-      score += 1;
-      reasons.add(`section body match: ${section.heading}`);
-    }
-  }
-  return { score, reasons: [...reasons] };
-}
-
-function tokenize(input: string): Set<string> {
-  return new Set(
-    input
-      .toLocaleLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter((token) => token.length > 1 && !stopWords.has(token)),
-  );
 }

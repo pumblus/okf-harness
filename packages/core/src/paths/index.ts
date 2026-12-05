@@ -5,7 +5,6 @@ export const PATH_OUTSIDE_WORKSPACE = "PATH_OUTSIDE_WORKSPACE" as const;
 
 export class WorkspacePathError extends Error {
   readonly code = PATH_OUTSIDE_WORKSPACE;
-
   constructor(
     message: string,
     readonly workspaceRoot: string,
@@ -22,12 +21,13 @@ export type WorkspacePathResolution = {
   relativePath: string;
 };
 
-export function toPosixPath(input: string): string {
-  return input.replace(/\\/g, "/");
-}
+export const toPosixPath = (input: string): string => input.replaceAll("\\", "/");
+export const toPosixRelativePath = (from: string, to: string): string =>
+  toPosixPath(path.relative(from, to));
 
-export function toPosixRelativePath(from: string, to: string): string {
-  return toPosixPath(path.relative(from, to));
+export function errorCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : undefined;
 }
 
 export async function safeResolveWorkspacePath(
@@ -37,90 +37,48 @@ export async function safeResolveWorkspacePath(
   if (input.trim().length === 0) {
     throw new WorkspacePathError("Workspace path input must not be empty.", workspaceRoot, input);
   }
-
-  const requestedWorkspaceRoot = path.resolve(workspaceRoot);
-  const resolvedWorkspaceRoot = await realpathExistingPrefix(
-    requestedWorkspaceRoot,
-    requestedWorkspaceRoot,
-    ".",
-  );
+  const reqRoot = path.resolve(workspaceRoot);
+  const resolvedRoot = await realpathPrefix(reqRoot, reqRoot, ".");
   const candidate = path.isAbsolute(input)
     ? path.resolve(input)
-    : path.resolve(resolvedWorkspaceRoot, input);
-  const resolvedCandidate = await realpathExistingPrefix(candidate, resolvedWorkspaceRoot, input);
-
-  if (!isPathInside(resolvedWorkspaceRoot, resolvedCandidate)) {
-    throw new WorkspacePathError(
-      `Path resolves outside workspace: ${input}`,
-      resolvedWorkspaceRoot,
-      input,
-    );
+    : path.resolve(resolvedRoot, input);
+  const resolvedCandidate = await realpathPrefix(candidate, resolvedRoot, input);
+  const rel = path.relative(resolvedRoot, resolvedCandidate);
+  if (rel.length > 0 && (rel.startsWith("..") || path.isAbsolute(rel))) {
+    throw new WorkspacePathError(`Path resolves outside workspace: ${input}`, resolvedRoot, input);
   }
-
   return {
-    workspaceRoot: resolvedWorkspaceRoot,
+    workspaceRoot: resolvedRoot,
     absolutePath: resolvedCandidate,
-    relativePath: toPosixRelativePath(resolvedWorkspaceRoot, resolvedCandidate),
+    relativePath: toPosixPath(rel),
   };
 }
 
-function isPathInside(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative.length === 0 || (!relative.startsWith("..") && !path.isAbsolute(relative));
-}
-
-async function realpathExistingPrefix(
-  candidate: string,
-  workspaceRoot: string,
-  input: string,
-): Promise<string> {
-  const missingSegments: string[] = [];
-  let current = candidate;
-
+async function realpathPrefix(candidate: string, root: string, input: string): Promise<string> {
+  const tail: string[] = [];
+  let cur = candidate;
   while (true) {
     try {
-      const existing = await realpath(current);
-      return path.join(existing, ...missingSegments.reverse());
+      return path.join(await realpath(cur), ...tail.reverse());
     } catch (error) {
-      if (errorCode(error) === "ELOOP" || (await isSymbolicLink(current))) {
-        throw new WorkspacePathError(
-          `Path resolves outside workspace: ${input}`,
-          workspaceRoot,
-          input,
-        );
+      const code = errorCode(error);
+      if (code === "ELOOP" || (await isSymlink(cur))) {
+        throw new WorkspacePathError(`Path resolves outside workspace: ${input}`, root, input);
       }
-      if (errorCode(error) !== "ENOENT") {
-        throw error;
-      }
-
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return path.resolve(candidate);
-      }
-
-      missingSegments.push(path.basename(current));
-      current = parent;
+      if (code !== "ENOENT") throw error;
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(candidate);
+      tail.push(path.basename(cur));
+      cur = parent;
     }
   }
 }
 
-async function isSymbolicLink(filePath: string): Promise<boolean> {
+async function isSymlink(filePath: string): Promise<boolean> {
   try {
     return (await lstat(filePath)).isSymbolicLink();
   } catch (error) {
-    if (errorCode(error) === "ENOENT") {
-      return false;
-    }
+    if (errorCode(error) === "ENOENT") return false;
     throw error;
   }
-}
-
-/** Reads a string error code such as `ENOENT` from a thrown error. */
-export function errorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code : undefined;
 }
