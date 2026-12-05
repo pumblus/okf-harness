@@ -56,11 +56,11 @@ node packages/cli/dist/main.js doctor --json
 - Keep runtime changes inside the current public scope or an accepted issue.
 - Keep `@okf-harness/core` independent from CLI, agent-pack, and other higher-level packages.
 - Keep `@okf-harness/cli` as the bridge between core and agent-pack behavior.
-- Follow the guardrails in [docs/agents/guardrails.md](docs/agents/guardrails.md).
+- Follow the guardrails in [AGENTS.md](AGENTS.md).
 
 ## Tests
 
-Use the smallest verifier that proves your change. The full agent verify loop is in [docs/agents/verify.md](docs/agents/verify.md):
+Use the smallest verifier that proves your change. The full verify loop (also in [AGENTS.md](AGENTS.md)):
 
 ```bash
 pnpm test
@@ -101,6 +101,6 @@ Before opening a PR:
 
 - run the relevant tests
 - update docs for user-visible behavior changes
-- follow the guardrails in [docs/agents/guardrails.md](docs/agents/guardrails.md)
+- follow the guardrails in [AGENTS.md](AGENTS.md)
 - avoid unrelated formatting churn
 - mention any checks you could not run

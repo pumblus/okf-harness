@@ -58,11 +58,11 @@ node packages/cli/dist/main.js doctor --json
 - 运行时改动限制在当前阶段或已接受的 issue 范围内。
 - 保持 `@okf-harness/core` 独立于 CLI、agent-pack 和其他上层包。
 - 保持 `@okf-harness/cli` 作为 core 和 agent-pack 行为之间的桥梁。
-- 遵循 [docs/agents/guardrails.md](../../docs/agents/guardrails.md) 中的护栏。
+- 遵循 [AGENTS.md](../../AGENTS.md) 中的护栏。
 
 ## 测试
 
-用最小的验证方式证明你的改动有效。智能体的完整验证循环见 [docs/agents/verify.md](../../docs/agents/verify.md)：
+用最小的验证方式证明你的改动有效。完整的验证循环（另见 [AGENTS.md](../../AGENTS.md)）：
 
 ```bash
 pnpm test
@@ -103,6 +103,6 @@ README 应面向用户、篇幅简短。命令参考放在 [docs/CLI.md](CLI.md)
 
 - 运行相关测试
 - 对用户可见的行为变化更新文档
-- 遵循 [docs/agents/guardrails.md](../../docs/agents/guardrails.md) 中的护栏
+- 遵循 [AGENTS.md](../../AGENTS.md) 中的护栏
 - 避免无关的格式化变动
 - 注明你无法运行的检查项

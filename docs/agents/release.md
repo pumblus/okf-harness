@@ -14,7 +14,7 @@ Release size is decided per case from the feature arcs in the window, not by cal
 
 - Tree is clean: `git status --short`.
 - GitHub auth, target repo, remote, branch, and `HEAD` are correct.
-- GitHub settings: Issues and Actions CI enabled; squash-merge only; auto-delete merged head branches; canonical labels from `../../../dev-home/docs/triage-labels.md`; Projects, Discussions, Wiki, and Dependabot disabled.
+- GitHub settings: Issues and Actions CI enabled; squash-merge only; auto-delete merged head branches; Projects, Discussions, Wiki, and Dependabot disabled.
 
 ## Public leak gates
 

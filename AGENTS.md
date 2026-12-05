@@ -1,17 +1,31 @@
 # OKF Harness
 
-An agent-first, local-first, terminal-native harness for maintaining OKF-compatible LLM Wikis through coding agents. Unified agent entrypoint: `okf-harness`; CLI alias: `okfh`. Shared engineering skills and issue/domain conventions live in `../dev-home/`.
+An agent-first, local-first, terminal-native harness for maintaining OKF-compatible LLM Wikis through coding agents. Unified agent entrypoint: `okf-harness`; CLI alias: `okfh`. Shared engineering skills and domain conventions live in `../dev-home/`.
 
 ## Toolchain & Boundaries
 
-- **Package manager & runtime:** `pnpm` 11 (not `npm`), Node >= 22. Run root scripts with `-w` from any directory: `pnpm -w run test`, `pnpm -w run typecheck`, `pnpm -w run lint` (Biome + `docs:llms:check`), `pnpm -w run build`.
-- **Package layering:** `packages/core` stays free of imports from sibling packages; `packages/cli` bridges `core` and `agent-pack`, exposing `--json` across commands.
-- **Immutable fixtures:** keep `examples/*/raw/sources/` untouched; register a new raw source instead of editing an existing one.
+- **Package manager & runtime:** `pnpm` 11 (not `npm`), Node >= 22. Keep `-w` when running root scripts from any directory (without `-w` inside a package dir, `pnpm <script>` falls back to `pnpm exec`).
+- **Package layering:** `packages/core` stays free of imports from sibling packages (enforced by `packages/core/test/layering.test.ts`); `packages/cli` bridges `core` and `agent-pack`, exposing `--json` across commands.
+
+## Verify Loop
+
+Run the smallest verifier while iterating; before calling any change done, pass all in order:
+
+1. `pnpm -w run test` — add or update a test proving the change.
+2. `pnpm -w run typecheck` — clean.
+3. `pnpm -w run lint` — clean (Biome + `docs:llms:check`; required before PR).
+4. CLI/workspace changes: `pnpm -w run build`, then exercise the built binary (`node packages/cli/dist/main.js check --workspace <ws> --json`).
 
 ## Context Pointers
 
-- **Finishing any change** → run the [verify loop](docs/agents/verify.md).
-- **User-facing text, `okfh` CLI contracts, workflows, or cross-package/feature changes** → read [docs/agents/read-before-write.md](docs/agents/read-before-write.md) (routes to `CONTEXT.md`, `docs/CLI.md`, `docs/WORKFLOWS.md`, `docs/adr/`, `docs/ROADMAP.md`).
-- **Opening a PR** → read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/agents/guardrails.md](docs/agents/guardrails.md).
-- **Preparing or validating a public release** → read [docs/agents/release.md](docs/agents/release.md).
-- **GitHub issues, triage labels, or ADR workflow** → read `../dev-home/docs/issue-tracker.md`, `../dev-home/docs/triage-labels.md`, and `../dev-home/docs/domain.md` (this repo's product glossary is `CONTEXT.md`).
+- **Product language:** read [CONTEXT.md](CONTEXT.md) before writing user-facing text, prompts, or skills (use its terms, never its _Avoid_ list).
+- **CLI contract & journeys:** read [docs/CLI.md](docs/CLI.md) (JSON shapes are agent contracts) and [docs/WORKFLOWS.md](docs/WORKFLOWS.md) before touching commands or user journeys.
+- **Decisions, direction, & PRs:** read `docs/adr/`, [docs/ROADMAP.md](docs/ROADMAP.md), and [CONTRIBUTING.md](CONTRIBUTING.md); follow `../dev-home/docs/domain.md` for ADR workflow.
+- **Public releases:** read [docs/agents/release.md](docs/agents/release.md) only when preparing or validating a release.
+
+## Guardrails
+
+- Keep credentials, tokens, and private absolute paths out of tracked files.
+- Keep `examples/*/raw/sources/` and fixture raw sources untouched; register a new raw source instead of editing an existing one.
+- Keep agent guidance (`packages/agent-pack` and `skills/`) in sync with the CLI behavior it describes.
+- Scope each PR to one problem (include JSON command examples for CLI changes); leave version bumps, publishing, tagging, and releases to release work.
