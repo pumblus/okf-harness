@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { packageInfo } from "../src/index.js";
-import { createWorkspacePlan } from "../src/workspace/index.js";
+import { createWorkspacePlan, packageInfo } from "../src/index.js";
 
 describe("@okf-harness/core", () => {
   it("exposes core package metadata", () => {

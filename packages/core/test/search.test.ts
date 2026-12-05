@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { searchWorkspace } from "../src/search/index.js";
+import { searchWorkspace } from "../src/index.js";
 import { validWorkspaceFixture } from "./helpers.js";
 
 describe("OKF deterministic search", () => {

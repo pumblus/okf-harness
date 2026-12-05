@@ -1,8 +1,6 @@
-import { Command } from "commander";
 import { describe, expect, it } from "vitest";
-import { humanCheck, registerWorkspaceCommands } from "../src/commands/workspace.js";
-import { writeResult } from "../src/render/result.js";
-import type { CliIo, JsonEnvelope } from "../src/types.js";
+import { humanCheck, registerWorkspaceCommands } from "../src/index.js";
+import { type CliIo, Command, type JsonEnvelope, writeResult } from "../src/router.js";
 
 function render(envelope: JsonEnvelope): string {
   return humanCheck(envelope);

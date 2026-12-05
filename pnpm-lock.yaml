@@ -40,9 +40,6 @@ importers:
       '@okf-harness/core':
         specifier: 0.8.1
         version: link:../core
-      commander:
-        specifier: 4.1.1
-        version: 4.1.1
 
   packages/core:
     dependencies:

@@ -1,8 +1,11 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { checkWorkspace } from "../src/check/index.js";
-import { addSource, readSourceManifest } from "../src/source/index.js";
-import { clearReconciliation } from "../src/source/reconciliation.js";
+import {
+  addSource,
+  checkWorkspace,
+  clearReconciliation,
+  readSourceManifest,
+} from "../src/index.js";
 import { copyValidWorkspace, validWorkspaceFixture } from "./helpers.js";
 
 describe("OKF workspace check", () => {

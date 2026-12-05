@@ -1,19 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { checkWorkspace } from "../src/check/index.js";
-import { planEvidenceBrief } from "../src/evidence/index.js";
-import { buildWorkspaceGraphData } from "../src/graph/index.js";
-import { lintWorkspace } from "../src/lint/index.js";
-import { readWorkspaceDocument } from "../src/read/index.js";
-import { searchWorkspace } from "../src/search/index.js";
-import { readWorkspaceStatus } from "../src/workspace/index.js";
+import {
+  buildWorkspaceGraphData,
+  checkWorkspace,
+  lintWorkspace,
+  planEvidenceBrief,
+  readWorkspaceDocument,
+  readWorkspaceStatus,
+  searchWorkspace,
+} from "../src/index.js";
 import { copyValidWorkspace } from "./helpers.js";
 
-vi.mock("../src/okf/concepts.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/okf/concepts.js")>();
+vi.mock("../src/okf.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/okf.js")>();
   return { ...actual, scanConcepts: vi.fn(actual.scanConcepts) };
 });
 
-import { scanConcepts } from "../src/okf/concepts.js";
+import { scanConcepts } from "../src/okf.js";
 
 const mockedScanConcepts = vi.mocked(scanConcepts);
 

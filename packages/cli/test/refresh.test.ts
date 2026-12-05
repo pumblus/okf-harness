@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createWorkspaceRefreshHint } from "../src/refresh.js";
+import { createWorkspaceRefreshHint } from "../src/router.js";
 
 describe("workspace refresh hints", () => {
   it("omits command lines when the agent executable is absent", async () => {

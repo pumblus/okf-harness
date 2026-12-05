@@ -1,16 +1,23 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkCurrencyFromSnapshot, checkLintResult, checkWorkspace } from "../src/check/index.js";
-import { planEvidenceBrief } from "../src/evidence/index.js";
 import {
   buildWorkspaceGraphData,
   buildWorkspaceGraphDataFromSnapshot,
-} from "../src/graph/index.js";
-import { readWorkspaceSnapshot } from "../src/lineage/index.js";
-import { lintWorkspace, lintWorkspaceFromSnapshot } from "../src/lint/index.js";
-import { readWorkspaceDocument, readWorkspaceDocumentFromSnapshot } from "../src/read/index.js";
-import { searchWorkspace, searchWorkspaceFromSnapshot } from "../src/search/index.js";
-import { readWorkspaceStatus } from "../src/workspace/index.js";
+  planEvidenceBrief,
+  readWorkspaceDocument,
+  readWorkspaceDocumentFromSnapshot,
+  searchWorkspace,
+  searchWorkspaceFromSnapshot,
+} from "../src/query.js";
+import {
+  checkCurrencyFromSnapshot,
+  checkLintResult,
+  checkWorkspace,
+  lintWorkspace,
+  lintWorkspaceFromSnapshot,
+  readWorkspaceSnapshot,
+  readWorkspaceStatus,
+} from "../src/validation.js";
 import { copyValidWorkspace, validWorkspaceFixture } from "./helpers.js";
 
 const fixedNow = new Date("2026-01-01T00:00:00.000Z");

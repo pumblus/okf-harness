@@ -1,6 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { readWorkspaceDocument } from "../src/read/index.js";
+import { readWorkspaceDocument } from "../src/index.js";
 import { copyValidWorkspace, validWorkspaceFixture } from "./helpers.js";
 
 describe("OKF bounded read", () => {

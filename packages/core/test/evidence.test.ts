@@ -2,8 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { planEvidenceBrief } from "../src/evidence/index.js";
-import { addSource } from "../src/source/index.js";
+import { addSource, planEvidenceBrief } from "../src/index.js";
 import { validWorkspaceFixture } from "./helpers.js";
 
 // The guidance string's presence is the write-back boolean; match the fact it

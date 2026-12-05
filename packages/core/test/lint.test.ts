@@ -1,8 +1,6 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { checkWorkspace } from "../src/check/index.js";
-import { lintWorkspace } from "../src/lint/index.js";
-import { addSource } from "../src/source/index.js";
+import { addSource, checkWorkspace, lintWorkspace } from "../src/index.js";
 import { copyValidWorkspace, validWorkspaceFixture } from "./helpers.js";
 
 describe("OKF hard linter", () => {

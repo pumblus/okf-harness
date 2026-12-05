@@ -1,30 +1,17 @@
-import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
-import { parseArgs, promisify } from "node:util";
-import {
-  commandErrorDetails,
-  commandExitCode,
-  commandStderr,
-  commandStdout,
-  type DetectedShadowingGlobalInstall,
-  detectShadowingGlobalInstalls,
-  findExecutable,
-  type NativeInstallCommand,
-  type NativeIntegrationId,
-  type NativeIntegrationProfile,
-  type NativeIntegrationVerificationResult,
-  nativeIntegrationProfile,
-  type ProbeRunner,
-  probeCommands,
-  shadowingGlobalInstallCleanupCommand,
-  shouldUseWindowsShell,
-  supportedNativeIntegrationProfiles,
-  verifyNativeIntegration,
-  windowsShellInvocation,
+import { parseArgs } from "node:util";
+import type {
+  DetectedShadowingGlobalInstall,
+  NativeInstallCommand,
+  NativeIntegrationId,
+  NativeIntegrationProfile,
+  NativeIntegrationVerificationResult,
+  ProbeRunner,
 } from "@okf-harness/agent-pack";
+import * as pack from "@okf-harness/agent-pack";
 import {
   type ConfigIssue,
   readWorkspaceConfig,
@@ -32,73 +19,35 @@ import {
   WorkspaceResolutionError,
 } from "@okf-harness/core";
 
-export const packageInfo = {
-  name: "@okf-harness/setup",
-  role: "setup",
-} as const;
-
+export const packageInfo = { name: "@okf-harness/setup", role: "setup" } as const;
 export type PackageInfo = typeof packageInfo;
-
 export type SetupAgentId = NativeIntegrationId;
-
 export type SetupIo = {
-  writeOut: (chunk: string) => void;
-  writeErr: (chunk: string) => void;
+  writeOut: (c: string) => void;
+  writeErr: (c: string) => void;
   readLine?: (prompt: string) => Promise<string>;
 };
-
 export type SetupCommandResult = Awaited<ReturnType<ProbeRunner>>;
-
-// Same shape as ProbeRunner except `env` is required: setup never inherits the
-// ambient environment silently, every caller passes the env it resolved.
 export type RunSetupCommand = (
   command: string,
   args: string[],
   options: { cwd?: string | undefined; env: NodeJS.ProcessEnv; shell?: boolean | undefined },
 ) => Promise<SetupCommandResult>;
-
 export type SetupNativeInstallCommand = NativeInstallCommand;
-
 export type SetupShadowingInstallPlan = DetectedShadowingGlobalInstall;
-
 export type RunSetupOptions = {
   env?: NodeJS.ProcessEnv;
   nodeVersion?: string;
   runtimePlatform?: NodeJS.Platform | string;
   runCommand?: RunSetupCommand;
 };
-
-export type RuntimeInvocation = {
-  command: "npx";
-  args: string[];
-};
-
+export type RuntimeInvocation = { command: "npx"; args: string[] };
 export type RuntimeLauncherOutcome =
-  | {
-      code: "DELEGATED";
-      workspaceRoot: string;
-      invocation: RuntimeInvocation;
-    }
-  | {
-      code: "RUNTIME_PIN_MISSING";
-      workspaceRoot: string;
-      adoptCommand: RuntimeInvocation;
-    }
-  | {
-      code: "CONFIG_INVALID";
-      workspaceRoot: string;
-      issues: ConfigIssue[];
-    }
-  | {
-      code: "WORKSPACE_NOT_FOUND";
-      startDir: string;
-    }
-  | {
-      code: "RUNTIME_EXECUTION_FAILED";
-      workspaceRoot: string;
-      invocation: RuntimeInvocation;
-    };
-
+  | { code: "DELEGATED"; workspaceRoot: string; invocation: RuntimeInvocation }
+  | { code: "RUNTIME_PIN_MISSING"; workspaceRoot: string; adoptCommand: RuntimeInvocation }
+  | { code: "CONFIG_INVALID"; workspaceRoot: string; issues: ConfigIssue[] }
+  | { code: "WORKSPACE_NOT_FOUND"; startDir: string }
+  | { code: "RUNTIME_EXECUTION_FAILED"; workspaceRoot: string; invocation: RuntimeInvocation };
 export type SetupRunResult = {
   exitCode: number;
   stdout: string;
@@ -106,18 +55,10 @@ export type SetupRunResult = {
   outcome?: RuntimeLauncherOutcome;
 };
 
-type RuntimeLauncherArgs = {
-  workspaceRoot?: string;
-  runtimeArgs: string[];
-};
-
-type RuntimeLauncherOptions = {
-  env: NodeJS.ProcessEnv;
-  runCommand: RunSetupCommand;
-  writeErr: (chunk: string) => void;
-  writeOut: (chunk: string) => void;
-};
-
+type AgentSelection =
+  | { kind: "default" }
+  | { kind: "auto" }
+  | { kind: "explicit"; agents: Set<SetupAgentId> };
 type SetupArgs = {
   cleanupOnly: boolean;
   dryRun: boolean;
@@ -126,109 +67,41 @@ type SetupArgs = {
   selection: AgentSelection;
 };
 
-type ParsedCommandArgs =
-  | { kind: "launch"; args: RuntimeLauncherArgs }
-  | { kind: "setup"; args: SetupArgs }
-  | { error: string };
-
-type AgentSelection =
-  | { kind: "default" }
-  | { kind: "auto" }
-  | { kind: "explicit"; agents: Set<SetupAgentId> };
-
-type SetupAgentProfile = NativeIntegrationProfile;
-
-export type SetupAgentPlan = {
-  id: SetupAgentId;
-  label: string;
-  supportLevel: "native-supported";
-  detected: boolean;
-  selected: boolean;
-  optIn: boolean;
-  command: string;
-  nativeInstall: string;
-  nativeInstallCommands: readonly SetupNativeInstallCommand[];
-  verificationCommands: readonly SetupNativeInstallCommand[];
-  expectedIdentity: string;
-  installLaterCommand: string;
-  executablePath?: string;
+const pkgJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+  version: string;
 };
-
-export type SetupPlan = {
-  setupVersion: string;
-  nodeVersion: string;
-  cleanupOnly: boolean;
-  dryRun: boolean;
-  verifyRemote: boolean;
-  yes: boolean;
-  warnings: string[];
-  shadowingInstalls: SetupShadowingInstallPlan[];
-  agents: SetupAgentPlan[];
-};
-
-const execFileAsync = promisify(execFile);
-const packageVersion = JSON.parse(
-  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-) as { version: string };
+const packageVersion = pkgJson.version;
 const runtimePackageName = "@okf-harness/cli";
 const runtimeStartMarker = "\u001eOKFH_RUNTIME_STARTED\u001e";
-const runtimeWrapperSource = `
-const { spawn } = require("node:child_process");
-const { existsSync, readFileSync } = require("node:fs");
-const path = require("node:path");
-const packageSpec = process.argv[1];
-const runtimeArgs = process.argv.slice(2);
-let runtimeBin;
-for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-  const packageRoot = path.resolve(directory, "..", "@okf-harness", "cli");
-  const manifestPath = path.join(packageRoot, "package.json");
-  if (!existsSync(manifestPath)) continue;
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  if (manifest.name + "@" + manifest.version !== packageSpec) continue;
-  const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.okfh;
-  if (typeof bin !== "string") continue;
-  const candidate = path.resolve(packageRoot, bin);
-  if (existsSync(candidate)) {
-    runtimeBin = candidate;
-    break;
-  }
-}
-if (runtimeBin === undefined) {
-  process.stderr.write("Could not resolve the pinned okfh runtime.\\n");
-  process.exit(1);
-}
-const child = spawn(process.execPath, [runtimeBin, ...runtimeArgs], {
-  env: process.env,
-  stdio: "inherit",
+const runtimeWrapperSource = `const{spawn}=require("node:child_process"),{existsSync,readFileSync}=require("node:fs"),path=require("node:path"),spec=process.argv[1],args=process.argv.slice(2);let bin;for(const d of(process.env.PATH??"").split(path.delimiter)){const r=path.resolve(d,"..","@okf-harness","cli"),m=path.join(r,"package.json");if(!existsSync(m))continue;const j=JSON.parse(readFileSync(m,"utf8"));if(j.name+"@"+j.version!==spec)continue;const b=typeof j.bin==="string"?j.bin:j.bin?.okfh;if(typeof b==="string"){const c=path.resolve(r,b);if(existsSync(c)){bin=c;break;}}}if(!bin){process.stderr.write("Could not resolve the pinned okfh runtime.\\n");process.exit(1);}const ch=spawn(process.execPath,[bin,...args],{env:process.env,stdio:"inherit"});ch.on("spawn",()=>process.stderr.write(${JSON.stringify(runtimeStartMarker)}));ch.on("error",(e)=>{process.stderr.write(String(e)+"\\n");process.exitCode=1;});ch.on("exit",(c)=>{process.exitCode=c??1;});`;
+const localRuntimeBinCache = new Map<string, string>();
+const cmdStr = (c: { command: string; args: string[] }): string => [c.command, ...c.args].join(" ");
+const npxInvoke = (flags: string[], ver: string, tail: string[]): RuntimeInvocation => ({
+  command: "npx",
+  args: [...flags, "--package", `${runtimePackageName}@${ver}`, "okfh", ...tail],
 });
-child.on("spawn", () => {
-  process.stderr.write(${JSON.stringify(runtimeStartMarker)});
-});
-child.on("error", (error) => {
-  process.stderr.write(String(error) + "\\n");
-  process.exitCode = 1;
-});
-child.on("exit", (code) => {
-  process.exitCode = code ?? 1;
-});
-`;
-
-const invalidAgentsMessage =
-  "Setup agents must be: auto, claude, codex, opencode, pi, hermes, openclaw.";
-
-const setupAgentProfiles: readonly SetupAgentProfile[] = supportedNativeIntegrationProfiles;
+const runCommandDefault: RunSetupCommand = (cmd, args, opts) =>
+  pack.defaultProbeRunner(cmd, args, opts);
+const runProbe =
+  (runCommand: RunSetupCommand, env: NodeJS.ProcessEnv): ProbeRunner =>
+  (cmd, args, opts) =>
+    runCommand(cmd, args, {
+      ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+      env,
+      shell: opts.shell,
+    });
 
 export async function runSetup(
   argv: string[] = process.argv,
   io: SetupIo = {
-    writeOut: (chunk) => process.stdout.write(chunk),
-    writeErr: (chunk) => process.stderr.write(chunk),
+    writeOut: (c) => process.stdout.write(c),
+    writeErr: (c) => process.stderr.write(c),
     readLine: async (prompt) => {
-      const readline = createInterface({ input: process.stdin, output: process.stdout });
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
       try {
-        return await readline.question(prompt);
+        return await rl.question(prompt);
       } finally {
-        readline.close();
+        rl.close();
       }
     },
   },
@@ -236,13 +109,13 @@ export async function runSetup(
 ): Promise<SetupRunResult> {
   const stdout: string[] = [];
   const stderr: string[] = [];
-  const writeOut = (chunk: string): void => {
-    stdout.push(chunk);
-    io.writeOut(chunk);
+  const writeOut = (c: string) => {
+    stdout.push(c);
+    io.writeOut(c);
   };
-  const writeErr = (chunk: string): void => {
-    stderr.push(chunk);
-    io.writeErr(chunk);
+  const writeErr = (c: string) => {
+    stderr.push(c);
+    io.writeErr(c);
   };
 
   const parsed = parseCommandArgs(argv.slice(2));
@@ -250,12 +123,11 @@ export async function runSetup(
     writeErr(`${parsed.error}\n`);
     return { exitCode: 1, stdout: stdout.join(""), stderr: stderr.join("") };
   }
-
   const env = options.env ?? process.env;
   const runtimePlatform = options.runtimePlatform ?? process.platform;
   const nodeVersion = options.nodeVersion ?? process.version;
-  const nodeMajor = parseNodeMajorVersion(nodeVersion);
-  if (nodeMajor === undefined || nodeMajor < 22) {
+  const nodeMajor = Number.parseInt(/^v?(\d+)(?:\.|$)/.exec(nodeVersion)?.[1] ?? "", 10);
+  if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
     writeErr(
       "OKF Harness setup requires Node.js 22 or newer. Download Node.js from https://nodejs.org.\n",
     );
@@ -265,8 +137,7 @@ export async function runSetup(
   if (parsed.kind === "launch") {
     const runCommand =
       options.runCommand ??
-      ((command: string, args: string[], commandOptions: Parameters<RunSetupCommand>[2]) =>
-        runRuntimeLauncherCommandDefault(command, args, commandOptions, runtimePlatform));
+      ((c, a, o) => runRuntimeLauncherCommandDefault(c, a, o, runtimePlatform));
     return launchRuntime(parsed.args, { env, runCommand, writeErr, writeOut });
   }
 
@@ -283,129 +154,125 @@ export async function runSetup(
 
   let exitCode = 0;
   if (!setupArgs.dryRun) {
-    exitCode = await clearShadowingGlobalInstalls({
+    const ctx = {
       env,
       io: { ...io, writeOut, writeErr },
       parsed: setupArgs,
       plan,
       runCommand,
       runtimePlatform,
-    });
-
-    const nativeInstallExitCode = await installSelectedNativeIntegrations({
-      env,
-      io: { ...io, writeOut, writeErr },
-      parsed: setupArgs,
-      plan,
-      runCommand,
-      runtimePlatform,
-    });
-    exitCode = Math.max(exitCode, nativeInstallExitCode);
+    };
+    exitCode = Math.max(
+      await clearShadowingGlobalInstalls(ctx),
+      await installSelectedNativeIntegrations(ctx),
+    );
   }
-
   return { exitCode, stdout: stdout.join(""), stderr: stderr.join("") };
 }
 
+const NEXT_WS_LAUNCH = ["Run from inside an OKF Harness workspace or pass --workspace <path>."];
+
 async function launchRuntime(
-  parsed: RuntimeLauncherArgs,
-  options: RuntimeLauncherOptions,
+  parsed: { workspaceRoot?: string; runtimeArgs: string[] },
+  options: {
+    env: NodeJS.ProcessEnv;
+    runCommand: RunSetupCommand;
+    writeErr: (c: string) => void;
+    writeOut: (c: string) => void;
+  },
 ): Promise<SetupRunResult> {
+  const fail = (
+    outcome: Exclude<RuntimeLauncherOutcome, { code: "DELEGATED" }>,
+    workspace: string | null,
+    message: string,
+    data?: Record<string, unknown>,
+    details?: Record<string, unknown>,
+    exitCode = 1,
+    next: string[] = [],
+  ): SetupRunResult => {
+    const error = { code: outcome.code, message, ...(details === undefined ? {} : { details }) };
+    const envp = {
+      ok: false,
+      command: "launch",
+      workspace,
+      data: { outcome: outcome.code, ...data },
+      warnings: [],
+      error,
+      next,
+    };
+    const stderr = `${JSON.stringify(envp)}\n`;
+    options.writeErr(stderr);
+    return { exitCode, stdout: "", stderr, outcome };
+  };
+
   let workspaceRoot: string;
   try {
     workspaceRoot = await resolveWorkspaceRoot({
       workspaceRoot: parsed.workspaceRoot,
       startDir: options.env.PWD,
     });
-  } catch (error) {
+  } catch (e) {
     const startDir =
-      error instanceof WorkspaceResolutionError
-        ? error.startDir
+      e instanceof WorkspaceResolutionError
+        ? e.startDir
         : path.resolve(parsed.workspaceRoot ?? options.env.PWD ?? process.cwd());
-    const outcome = { code: "WORKSPACE_NOT_FOUND", startDir } as const;
-    return runtimeLauncherFailure(options.writeErr, outcome, {
-      workspace: null,
-      message: error instanceof Error ? error.message : "Workspace resolution failed.",
-      data: { startDir },
-      next: ["Run from inside an OKF Harness workspace or pass --workspace <path>."],
-    });
+    const msg = e instanceof Error ? e.message : "Workspace resolution failed.";
+    return fail(
+      { code: "WORKSPACE_NOT_FOUND", startDir },
+      null,
+      msg,
+      { startDir },
+      undefined,
+      1,
+      NEXT_WS_LAUNCH,
+    );
   }
 
   try {
     await access(path.join(workspaceRoot, "okfh.config.yaml"));
-  } catch (error) {
-    if (isMissingPathError(error)) {
-      const outcome = { code: "WORKSPACE_NOT_FOUND", startDir: workspaceRoot } as const;
-      return runtimeLauncherFailure(options.writeErr, outcome, {
-        workspace: null,
-        message: "Could not find okfh.config.yaml in the requested workspace.",
-        data: { startDir: workspaceRoot },
-        next: ["Run from inside an OKF Harness workspace or pass --workspace <path>."],
-      });
+  } catch (e) {
+    const code = pack.nodeErrorCode(e);
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return fail(
+        { code: "WORKSPACE_NOT_FOUND", startDir: workspaceRoot },
+        null,
+        "Could not find okfh.config.yaml in the requested workspace.",
+        { startDir: workspaceRoot },
+        undefined,
+        1,
+        NEXT_WS_LAUNCH,
+      );
     }
   }
 
   const config = await readWorkspaceConfig(workspaceRoot);
   if (!config.ok) {
-    const outcome = {
-      code: "CONFIG_INVALID",
-      workspaceRoot,
-      issues: config.issues,
-    } as const;
-    return runtimeLauncherFailure(options.writeErr, outcome, {
-      workspace: workspaceRoot,
-      message: "Workspace config is invalid.",
-      data: { issues: config.issues },
-    });
+    const out = { code: "CONFIG_INVALID" as const, workspaceRoot, issues: config.issues };
+    return fail(out, workspaceRoot, "Workspace config is invalid.", { issues: config.issues });
   }
-  if (config.config.runtime === undefined) {
-    const adoptCommand: RuntimeInvocation = {
-      command: "npx",
-      args: [
-        "--yes",
-        "--package",
-        `${runtimePackageName}@${packageVersion.version}`,
-        "okfh",
-        "adopt-runtime",
-        "--workspace",
-        workspaceRoot,
-        "--json",
-      ],
-    };
-    const outcome = {
-      code: "RUNTIME_PIN_MISSING",
+  if (!config.config.runtime) {
+    const adoptCommand = npxInvoke(["--yes"], packageVersion, [
+      "adopt-runtime",
+      "--workspace",
       workspaceRoot,
-      adoptCommand,
-    } as const;
-    return runtimeLauncherFailure(options.writeErr, outcome, {
-      workspace: workspaceRoot,
-      message: "Workspace runtime pin is missing.",
-      data: { adoptCommand },
-      next: ["Run data.adoptCommand, then retry launch."],
-    });
+      "--json",
+    ]);
+    return fail(
+      { code: "RUNTIME_PIN_MISSING", workspaceRoot, adoptCommand },
+      workspaceRoot,
+      "Workspace runtime pin is missing.",
+      { adoptCommand },
+      undefined,
+      1,
+      ["Run data.adoptCommand, then retry launch."],
+    );
   }
 
-  return delegateRuntime(
-    workspaceRoot,
-    {
-      command: "npx",
-      args: [
-        "--loglevel=silent",
-        "--yes",
-        "--package",
-        `${runtimePackageName}@${config.config.runtime.version}`,
-        "okfh",
-        ...parsed.runtimeArgs,
-      ],
-    },
-    options,
+  const invocation = npxInvoke(
+    ["--loglevel=silent", "--yes"],
+    config.config.runtime.version,
+    parsed.runtimeArgs,
   );
-}
-
-async function delegateRuntime(
-  workspaceRoot: string,
-  invocation: RuntimeInvocation,
-  options: RuntimeLauncherOptions,
-): Promise<SetupRunResult> {
   let result: SetupCommandResult;
   try {
     result = await options.runCommand(invocation.command, invocation.args, {
@@ -413,25 +280,23 @@ async function delegateRuntime(
       env: options.env,
       shell: false,
     });
-  } catch (error) {
-    const exitCode = commandExitCode(error);
-    if (exitCode === undefined || !runtimeDidStart(error)) {
-      const outcome = {
-        code: "RUNTIME_EXECUTION_FAILED",
+  } catch (e) {
+    const exitCode = pack.commandExitCode(e);
+    if (
+      exitCode === undefined ||
+      (e as { runtimeStarted?: unknown } | null)?.runtimeStarted !== true
+    ) {
+      return fail(
+        { code: "RUNTIME_EXECUTION_FAILED", workspaceRoot, invocation },
         workspaceRoot,
-        invocation,
-      } as const;
-      return runtimeLauncherFailure(options.writeErr, outcome, {
-        workspace: workspaceRoot,
-        message: "Pinned runtime could not be fetched or executed.",
-        data: { attemptedInvocation: invocation },
-        details: { cause: commandErrorDetails(error) },
-        ...(exitCode === undefined ? {} : { exitCode }),
-      });
+        "Pinned runtime could not be fetched or executed.",
+        { attemptedInvocation: invocation },
+        { cause: pack.commandErrorDetails(e) },
+        exitCode ?? 1,
+      );
     }
-    result = { exitCode, stdout: commandStdout(error), stderr: commandStderr(error) };
+    result = { exitCode, stdout: pack.commandStdout(e), stderr: pack.commandStderr(e) };
   }
-
   options.writeOut(result.stdout);
   options.writeErr(result.stderr);
   return {
@@ -442,36 +307,6 @@ async function delegateRuntime(
   };
 }
 
-function runtimeLauncherFailure(
-  writeErr: (chunk: string) => void,
-  outcome: Exclude<RuntimeLauncherOutcome, { code: "DELEGATED" }>,
-  options: {
-    workspace: string | null;
-    message: string;
-    data?: Record<string, unknown>;
-    details?: Record<string, unknown>;
-    exitCode?: number;
-    next?: string[];
-  },
-): SetupRunResult {
-  const envelope = {
-    ok: false,
-    command: "launch",
-    workspace: options.workspace,
-    data: { outcome: outcome.code, ...options.data },
-    warnings: [],
-    error: {
-      code: outcome.code,
-      message: options.message,
-      ...(options.details === undefined ? {} : { details: options.details }),
-    },
-    next: options.next ?? [],
-  };
-  const stderr = `${JSON.stringify(envelope)}\n`;
-  writeErr(stderr);
-  return { exitCode: options.exitCode ?? 1, stdout: "", stderr, outcome };
-}
-
 async function createSetupPlan(
   options: SetupArgs & {
     env: NodeJS.ProcessEnv;
@@ -479,53 +314,61 @@ async function createSetupPlan(
     runCommand: RunSetupCommand;
     runtimePlatform: NodeJS.Platform | string;
   },
-): Promise<SetupPlan> {
+) {
   const agents = await Promise.all(
-    setupAgentProfiles.map(async (profile): Promise<SetupAgentPlan> => {
-      const executablePath = await findExecutable(profile.command, options.env);
+    pack.supportedNativeIntegrationProfiles.map(async (p) => {
+      const executablePath = await pack.findExecutable(p.command, options.env);
       const detected = executablePath !== undefined;
-      const selected = isSelected(profile, detected, options.cleanupOnly, options.selection);
+      const selected =
+        !options.cleanupOnly &&
+        detected &&
+        (options.selection.kind === "explicit"
+          ? options.selection.agents.has(p.id)
+          : p.defaultSelected);
       return {
-        id: profile.id,
-        label: profile.label,
-        supportLevel: profile.supportLevel,
+        id: p.id,
+        label: p.label,
+        supportLevel: p.supportLevel,
         detected,
         selected,
-        optIn: !profile.defaultSelected,
-        command: profile.command,
-        nativeInstall: profile.nativeInstall,
-        nativeInstallCommands: profile.nativeInstallCommands,
-        verificationCommands: profile.verification.commands,
-        expectedIdentity: profile.verification.expectedIdentity,
-        installLaterCommand: `npx @okf-harness/setup@latest --agents ${profile.id}`,
+        optIn: !p.defaultSelected,
+        command: p.command,
+        nativeInstall: p.nativeInstall,
+        nativeInstallCommands: p.nativeInstallCommands,
+        verificationCommands: p.verification.commands,
+        expectedIdentity: p.verification.expectedIdentity,
+        installLaterCommand: `npx @okf-harness/setup@latest --agents ${p.id}`,
         ...(executablePath === undefined ? {} : { executablePath }),
       };
     }),
   );
-  const [recoverySupport, shadowingInstalls] = await Promise.all([
-    findExecutable("git", options.env),
-    detectShadowingGlobalInstalls({
+  const [gitPath, shadowingInstalls] = await Promise.all([
+    pack.findExecutable("git", options.env),
+    pack.detectShadowingGlobalInstalls({
       ...options,
       runCommand: runProbe(options.runCommand, options.env),
     }),
   ]);
+  const warnings =
+    gitPath === undefined
+      ? [
+          "Warning: workspace recovery dependency is unavailable, but native integration planning can continue.",
+        ]
+      : [];
   return {
-    setupVersion: packageVersion.version,
+    setupVersion: packageVersion,
     nodeVersion: options.nodeVersion,
     cleanupOnly: options.cleanupOnly,
     dryRun: options.dryRun,
     verifyRemote: options.verifyRemote,
     yes: options.yes,
-    warnings:
-      recoverySupport === undefined
-        ? [
-            "Warning: workspace recovery dependency is unavailable, but native integration planning can continue.",
-          ]
-        : [],
+    warnings,
     shadowingInstalls,
     agents,
   };
 }
+export type SetupPlan = Awaited<ReturnType<typeof createSetupPlan>>;
+export type SetupAgentPlan = SetupPlan["agents"][number];
 
 function renderSetupPlan(plan: SetupPlan): string {
   const lines = [
@@ -540,372 +383,270 @@ function renderSetupPlan(plan: SetupPlan): string {
       : "Remote checks: not requested.",
     "",
     "Removals",
+    ...(plan.shadowingInstalls.length === 0
+      ? ["- None"]
+      : [
+          ...plan.shadowingInstalls.map(
+            (i) =>
+              `- Remove ${i.label}: ${i.id === "runtime" ? i.executablePath : `${i.packageName}${i.version === undefined ? "" : `@${i.version}`}`}`,
+          ),
+          `  Clearing command: ${cmdStr(pack.shadowingGlobalInstallCleanupCommand)}`,
+        ]),
+    ...(plan.cleanupOnly ? ["", "Cleanup only: agent integrations are not selected."] : []),
+    ...(plan.warnings.length > 0 ? ["", "Warnings", ...plan.warnings.map((w) => `- ${w}`)] : []),
+    "",
+    "Detected install choices",
   ];
-
-  if (plan.shadowingInstalls.length === 0) {
-    lines.push("- None");
-  } else {
-    for (const install of plan.shadowingInstalls) {
-      const detectedAt =
-        install.id === "runtime"
-          ? install.executablePath
-          : `${install.packageName}${install.version === undefined ? "" : `@${install.version}`}`;
-      lines.push(`- Remove ${install.label}: ${detectedAt}`);
-    }
-    lines.push(`  Clearing command: ${commandToString(shadowingGlobalInstallCleanupCommand)}`);
-  }
-
-  if (plan.cleanupOnly) {
-    lines.push("", "Cleanup only: agent integrations are not selected.");
-  }
-
-  if (plan.warnings.length > 0) {
-    lines.push("", "Warnings", ...plan.warnings.map((warning) => `- ${warning}`));
-  }
-
-  const detected = plan.agents.filter((agent) => agent.detected);
-  lines.push("", "Detected install choices");
-  if (detected.length === 0) {
-    lines.push("- None");
-  } else {
-    for (const agent of detected) {
-      const checkbox = agent.selected ? "[x]" : "[ ]";
-      const state = agent.selected ? "selected" : agent.optIn ? "opt-in" : "available";
-      lines.push(`${checkbox} ${agent.label} - ${agent.supportLevel} - detected - ${state}`);
-      lines.push("  Native install commands:");
-      for (const command of agent.nativeInstallCommands) {
-        lines.push(`  - ${commandToString(command)}`);
-      }
-      lines.push("  Verification commands:");
-      for (const command of agent.verificationCommands) {
-        lines.push(`  - ${commandToString(command)}`);
-      }
-      lines.push(`  Expected identity: ${agent.expectedIdentity}`);
-      if (agent.id === "openclaw") {
-        lines.push("  Safety note: OpenClaw requires explicit opt-in before installation.");
-      }
+  const detected = plan.agents.filter((a) => a.detected);
+  if (detected.length === 0) lines.push("- None");
+  else {
+    for (const a of detected) {
+      const st = a.selected ? "selected" : a.optIn ? "opt-in" : "available";
+      lines.push(
+        `${a.selected ? "[x]" : "[ ]"} ${a.label} - ${a.supportLevel} - detected - ${st}`,
+        "  Native install commands:",
+        ...a.nativeInstallCommands.map((c) => `  - ${cmdStr(c)}`),
+        "  Verification commands:",
+        ...a.verificationCommands.map((c) => `  - ${cmdStr(c)}`),
+        `  Expected identity: ${a.expectedIdentity}`,
+        ...(a.id === "openclaw"
+          ? ["  Safety note: OpenClaw requires explicit opt-in before installation."]
+          : []),
+      );
     }
   }
-
-  const undetected = plan.agents.filter((agent) => !agent.detected);
-  lines.push("", "Install later");
-  if (undetected.length === 0) {
-    lines.push("- None");
-  } else {
-    for (const agent of undetected) {
-      lines.push(`${agent.label}: ${agent.installLaterCommand}`);
-    }
-  }
-
+  const undetected = plan.agents.filter((a) => !a.detected);
+  lines.push(
+    "",
+    "Install later",
+    ...(undetected.length === 0
+      ? ["- None"]
+      : undetected.map((a) => `${a.label}: ${a.installLaterCommand}`)),
+  );
   return `${lines.join("\n")}\n`;
 }
 
-function runProbe(runCommand: RunSetupCommand, env: NodeJS.ProcessEnv): ProbeRunner {
-  return (command, args, options) =>
-    runCommand(command, args, {
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      env,
-      shell: options.shell,
-    });
-}
-
-async function clearShadowingGlobalInstalls(options: {
+type SetupExecContext = {
   env: NodeJS.ProcessEnv;
   io: Required<Pick<SetupIo, "writeOut" | "writeErr">> & Pick<SetupIo, "readLine">;
   parsed: SetupArgs;
   plan: SetupPlan;
   runCommand: RunSetupCommand;
   runtimePlatform: NodeJS.Platform | string;
-}): Promise<number> {
-  if (options.plan.shadowingInstalls.length === 0) {
-    return 0;
-  }
+};
 
-  const shouldRemove =
-    options.parsed.yes ||
-    (await confirmYes(options.io, "Remove shadowing global installs? [Y/n] "));
-  if (!shouldRemove) {
+async function clearShadowingGlobalInstalls(options: SetupExecContext): Promise<number> {
+  if (options.plan.shadowingInstalls.length === 0) return 0;
+  const cmd = pack.shadowingGlobalInstallCleanupCommand;
+  const writeRem = (xs: SetupShadowingInstallPlan[]) =>
+    options.io.writeOut(
+      `Shadowing global installs remaining:\n${xs.map((i) => `- ${i.label}\n`).join("")}Clear with: ${cmdStr(cmd)}\n`,
+    );
+  if (
+    !options.parsed.yes &&
+    !(await confirmYes(options.io, "Remove shadowing global installs? [Y/n] "))
+  ) {
     options.io.writeOut("Shadowing global install removal skipped.\n");
-    writeRemainingShadowingInstalls(options.io.writeOut, options.plan.shadowingInstalls);
+    writeRem(options.plan.shadowingInstalls);
     return 0;
   }
-
-  const command = shadowingGlobalInstallCleanupCommand;
-  options.io.writeOut(`Removing shadowing global installs: ${commandToString(command)}\n`);
+  options.io.writeOut(`Removing shadowing global installs: ${cmdStr(cmd)}\n`);
   let exitCode = 0;
   try {
-    await options.runCommand(command.command, command.args, {
+    await options.runCommand(cmd.command, cmd.args, {
       env: options.env,
-      shell: shouldUseWindowsShell(options.runtimePlatform, command.command),
+      shell: pack.shouldUseWindowsShell(options.runtimePlatform, cmd.command),
     });
-  } catch (error) {
+  } catch (e) {
     exitCode = 1;
-    writeRuntimeCommandFailure(
-      options.io.writeErr,
-      "Shadowing global install removal failed",
-      command,
-      error,
+    const details = pack.commandErrorDetails(e);
+    options.io.writeErr(
+      `Shadowing global install removal failed: ${cmdStr(cmd)}\n${details ? `Details: ${details}\n` : ""}`,
     );
+    if (/eacces|eperm|permission denied/i.test(details)) {
+      options.io.writeErr(
+        `Next: Use a user-writable npm global prefix, then run ${cmdStr(cmd)} yourself.\n`,
+      );
+    }
   }
-
-  const remaining = await detectShadowingGlobalInstalls({
+  const remaining = await pack.detectShadowingGlobalInstalls({
     ...options,
     runCommand: runProbe(options.runCommand, options.env),
   });
-  if (remaining.length === 0) {
-    options.io.writeOut("Shadowing global install cleanup verified.\n");
-  } else {
-    writeRemainingShadowingInstalls(options.io.writeOut, remaining);
+  if (remaining.length === 0) options.io.writeOut("Shadowing global install cleanup verified.\n");
+  else {
+    writeRem(remaining);
     exitCode = 1;
   }
   return exitCode;
 }
 
-function writeRemainingShadowingInstalls(
-  writeOut: (chunk: string) => void,
-  installs: SetupShadowingInstallPlan[],
-): void {
-  writeOut("Shadowing global installs remaining:\n");
-  for (const install of installs) {
-    writeOut(`- ${install.label}\n`);
-  }
-  writeOut(`Clear with: ${commandToString(shadowingGlobalInstallCleanupCommand)}\n`);
-}
-
-type NativeInstallFailure = {
-  agent: SetupAgentPlan;
-  command: SetupNativeInstallCommand;
-  completedCommands: SetupNativeInstallCommand[];
-};
-
-type NativeVerificationReport = {
-  agent: SetupAgentPlan;
-  result: NativeIntegrationVerificationResult;
-};
-
-async function installSelectedNativeIntegrations(options: {
-  env: NodeJS.ProcessEnv;
-  io: Required<Pick<SetupIo, "writeOut" | "writeErr">> & Pick<SetupIo, "readLine">;
-  parsed: SetupArgs;
-  plan: SetupPlan;
-  runCommand: RunSetupCommand;
-  runtimePlatform: NodeJS.Platform | string;
-}): Promise<number> {
-  const agents = options.plan.agents.filter((agent) => agent.selected);
-  if (agents.length === 0) {
-    return 0;
-  }
-
-  if (!options.parsed.yes && agents.some((agent) => agent.id === "openclaw")) {
-    options.io.writeOut(
+async function installSelectedNativeIntegrations(options: SetupExecContext): Promise<number> {
+  const agents = options.plan.agents.filter((a) => a.selected);
+  if (agents.length === 0) return 0;
+  const out = options.io.writeOut;
+  if (!options.parsed.yes && agents.some((a) => a.id === "openclaw")) {
+    out(
       "OpenClaw safety note: install only native skills you trust; review them before enabling.\n",
     );
   }
-
-  const shouldInstall =
-    options.parsed.yes ||
-    (await confirmYes(options.io, "Install selected native integrations? [Y/n] "));
-  if (!shouldInstall) {
-    options.io.writeOut("Native integration installation skipped.\n");
+  if (
+    !options.parsed.yes &&
+    !(await confirmYes(options.io, "Install selected native integrations? [Y/n] "))
+  ) {
+    out("Native integration installation skipped.\n");
     return 0;
   }
 
-  const completedAgents: SetupAgentPlan[] = [];
-  const failures: NativeInstallFailure[] = [];
-  const verifications: NativeVerificationReport[] = [];
+  const completed: SetupAgentPlan[] = [];
+  const failures: Array<{
+    agent: SetupAgentPlan;
+    command: SetupNativeInstallCommand;
+    done: SetupNativeInstallCommand[];
+  }> = [];
+  const verifications: Array<{
+    agent: SetupAgentPlan;
+    result: NativeIntegrationVerificationResult;
+  }> = [];
+  const failMsg = (agent: SetupAgentPlan, cmd: SetupNativeInstallCommand, code?: number) =>
+    options.io.writeErr(
+      `Native install warning: ${agent.label}\nCommand: ${cmdStr(cmd)}\nReason: install-command-failed\n${code === undefined ? "" : `Exit code: ${code}\n`}`,
+    );
+
   for (const agent of agents) {
     let failed = false;
-    const completedCommands: SetupNativeInstallCommand[] = [];
-    for (const installCommand of agent.nativeInstallCommands) {
-      options.io.writeOut(`Installing ${agent.label}: ${commandToString(installCommand)}\n`);
-      const invocation = windowsShellInvocation(
-        installCommand.command,
+    const done: SetupNativeInstallCommand[] = [];
+    for (const cmd of agent.nativeInstallCommands) {
+      out(`Installing ${agent.label}: ${cmdStr(cmd)}\n`);
+      const inv = pack.windowsShellInvocation(
+        cmd.command,
         agent.executablePath,
         options.runtimePlatform,
       );
       try {
-        const result = await options.runCommand(invocation.command, installCommand.args, {
-          ...(invocation.cwd === undefined ? {} : { cwd: invocation.cwd }),
+        const res = await options.runCommand(inv.command, cmd.args, {
+          ...(inv.cwd === undefined ? {} : { cwd: inv.cwd }),
           env: options.env,
-          shell: invocation.shell,
+          shell: inv.shell,
         });
-        const exitCode = result.exitCode ?? 0;
-        if (exitCode !== 0) {
+        const code = res.exitCode ?? 0;
+        if (code !== 0) {
           failed = true;
-          failures.push({ agent, command: installCommand, completedCommands });
-          writeNativeInstallCommandFailure(options.io.writeErr, agent, installCommand, exitCode);
+          failures.push({ agent, command: cmd, done });
+          failMsg(agent, cmd, code);
           break;
         }
-        completedCommands.push(installCommand);
-      } catch (error) {
+        done.push(cmd);
+      } catch (e) {
         failed = true;
-        failures.push({ agent, command: installCommand, completedCommands });
-        writeNativeInstallCommandFailure(
-          options.io.writeErr,
-          agent,
-          installCommand,
-          commandExitCode(error),
-        );
+        failures.push({ agent, command: cmd, done });
+        failMsg(agent, cmd, pack.commandExitCode(e));
         break;
       }
     }
-    if (!failed) {
-      completedAgents.push(agent);
-    }
-    verifications.push({
-      agent,
-      result: await runNativeIntegrationVerification(agent, options),
-    });
+    if (!failed) completed.push(agent);
+    const def = pack.nativeIntegrationProfile(agent.id).verification;
+    const probes = await pack.probeCommands(
+      def.commands,
+      runProbe(options.runCommand, options.env),
+      {
+        env: options.env,
+        invocation: (c) =>
+          pack.windowsShellInvocation(c, agent.executablePath, options.runtimePlatform),
+        onProbe: (c) => out(`Verifying ${agent.label}: ${cmdStr(c)}\n`),
+      },
+    );
+    verifications.push({ agent, result: pack.verifyNativeIntegration(def, probes) });
   }
 
-  writeNativeInstallSummary(options.io.writeOut, completedAgents, failures, verifications);
+  const okNames = completed.length === 0 ? "None" : completed.map((a) => a.label).join(", ");
+  out(`Install results\nInstall commands completed without errors: ${okNames}\n`);
+  if (failures.length === 0) out("Install command warnings: None\n");
+  else {
+    out("Install command warnings:\n");
+    for (const f of failures) {
+      out(`- ${f.agent.label} failed at ${cmdStr(f.command)}\n`);
+      if (f.done.length > 0)
+        out(`  Completed before failure:\n${f.done.map((c) => `  - ${cmdStr(c)}\n`).join("")}`);
+      const retry = f.agent.nativeInstallCommands.slice(f.done.length);
+      out(`  Retry from failed command:\n${retry.map((c) => `  - ${cmdStr(c)}\n`).join("")}`);
+    }
+  }
+  out("Native integration verification\n");
+  for (const { agent, result } of verifications) {
+    const probes = agent.verificationCommands.map((c) => `  Probe: ${cmdStr(c)}\n`).join("");
+    const codeLine = result.exitCode === undefined ? "" : `  Exit code: ${result.exitCode}\n`;
+    out(
+      `- ${agent.label}: ${result.outcome}\n${probes}  Reason: ${result.reason}\n  Expected identity: ${result.expectedIdentity}\n${codeLine}`,
+    );
+    if (result.outcome === "unavailable")
+      out(`  Next: Update ${agent.label} and retry setup; the listed probe must be supported.\n`);
+    else if (result.outcome === "failed")
+      out("  Next: Retry the listed native install commands, then rerun setup.\n");
+  }
   return verifications.every(({ result }) => result.outcome === "verified") ? 0 : 1;
 }
 
-async function runNativeIntegrationVerification(
-  agent: SetupAgentPlan,
-  options: Pick<
-    Parameters<typeof installSelectedNativeIntegrations>[0],
-    "env" | "io" | "runCommand" | "runtimePlatform"
-  >,
-): Promise<NativeIntegrationVerificationResult> {
-  const definition = nativeIntegrationProfile(agent.id).verification;
-  const probeResults = await probeCommands(
-    definition.commands,
-    runProbe(options.runCommand, options.env),
-    {
-      env: options.env,
-      invocation: (command) =>
-        windowsShellInvocation(command, agent.executablePath, options.runtimePlatform),
-      onProbe: (probeCommand) => {
-        options.io.writeOut(`Verifying ${agent.label}: ${commandToString(probeCommand)}\n`);
-      },
-    },
-  );
-  return verifyNativeIntegration(definition, probeResults);
-}
+const confirmYes = async (io: SetupIo, prompt: string): Promise<boolean> => {
+  if (!io.readLine) return false;
+  const a = (await io.readLine(prompt)).trim().toLowerCase();
+  return a === "" || a === "y" || a === "yes";
+};
 
-function writeNativeInstallCommandFailure(
-  writeErr: (chunk: string) => void,
-  agent: SetupAgentPlan,
-  command: SetupNativeInstallCommand,
-  exitCode: number | undefined,
-): void {
-  writeErr(`Native install warning: ${agent.label}\n`);
-  writeErr(`Command: ${commandToString(command)}\n`);
-  writeErr("Reason: install-command-failed\n");
-  if (exitCode !== undefined) {
-    writeErr(`Exit code: ${exitCode}\n`);
+function resolveLocalPinnedRuntimeBin(
+  packageSpec: string,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const key = `${packageSpec}\0${env.PATH ?? ""}\0${env.npm_config_cache ?? ""}\0${env.HOME ?? ""}`;
+  const cached = localRuntimeBinCache.get(key);
+  if (cached && existsSync(cached)) return cached;
+
+  const chk = (pkgRoot: string): string | undefined => {
+    const mp = path.join(pkgRoot, "package.json");
+    if (!existsSync(mp)) return undefined;
+    try {
+      const m = JSON.parse(readFileSync(mp, "utf8")) as {
+        name?: string;
+        version?: string;
+        bin?: string | { okfh?: string };
+      };
+      if (`${m.name}@${m.version}` !== packageSpec) return undefined;
+      const b = typeof m.bin === "string" ? m.bin : m.bin?.okfh;
+      const c = typeof b === "string" ? path.resolve(pkgRoot, b) : undefined;
+      return c && existsSync(c) ? c : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  for (const dir of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const hit =
+      chk(path.resolve(dir, "..", "@okf-harness", "cli")) ??
+      chk(path.resolve(dir, "..", "lib", "node_modules", "@okf-harness", "cli"));
+    if (hit) {
+      localRuntimeBinCache.set(key, hit);
+      return hit;
+    }
   }
-}
-
-function writeNativeInstallSummary(
-  writeOut: (chunk: string) => void,
-  completedAgents: SetupAgentPlan[],
-  failures: NativeInstallFailure[],
-  verifications: NativeVerificationReport[],
-): void {
-  writeOut("Install results\n");
-  writeOut(
-    `Install commands completed without errors: ${
-      completedAgents.length === 0 ? "None" : completedAgents.map((agent) => agent.label).join(", ")
-    }\n`,
-  );
-  if (failures.length === 0) {
-    writeOut("Install command warnings: None\n");
-  } else {
-    writeOut("Install command warnings:\n");
-    for (const failure of failures) {
-      writeOut(`- ${failure.agent.label} failed at ${commandToString(failure.command)}\n`);
-      if (failure.completedCommands.length > 0) {
-        writeOut("  Completed before failure:\n");
-        for (const command of failure.completedCommands) {
-          writeOut(`  - ${commandToString(command)}\n`);
+  const cacheRoots = [
+    env.npm_config_cache ? path.join(env.npm_config_cache, "_npx") : undefined,
+    env.HOME ? path.join(env.HOME, ".npm", "_npx") : undefined,
+    env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "npm-cache", "_npx") : undefined,
+  ].filter((d): d is string => Boolean(d && existsSync(d)));
+  for (const root of cacheRoots) {
+    try {
+      for (const entry of readdirSync(root)) {
+        const hit = chk(path.join(root, entry, "node_modules", "@okf-harness", "cli"));
+        if (hit) {
+          localRuntimeBinCache.set(key, hit);
+          return hit;
         }
       }
-      writeOut("  Retry from failed command:\n");
-      for (const command of failure.agent.nativeInstallCommands.slice(
-        failure.completedCommands.length,
-      )) {
-        writeOut(`  - ${commandToString(command)}\n`);
-      }
+    } catch {
+      // ignore
     }
   }
-
-  writeOut("Native integration verification\n");
-  for (const { agent, result } of verifications) {
-    writeOut(`- ${agent.label}: ${result.outcome}\n`);
-    for (const command of agent.verificationCommands) {
-      writeOut(`  Probe: ${commandToString(command)}\n`);
-    }
-    writeOut(`  Reason: ${result.reason}\n`);
-    writeOut(`  Expected identity: ${result.expectedIdentity}\n`);
-    if (result.exitCode !== undefined) {
-      writeOut(`  Exit code: ${result.exitCode}\n`);
-    }
-    if (result.outcome === "unavailable") {
-      writeOut(
-        `  Next: Update ${agent.label} and retry setup; the listed probe must be supported.\n`,
-      );
-    } else if (result.outcome === "failed") {
-      writeOut("  Next: Retry the listed native install commands, then rerun setup.\n");
-    }
-  }
-}
-
-async function confirmYes(io: SetupIo, prompt: string): Promise<boolean> {
-  if (io.readLine === undefined) {
-    return false;
-  }
-  const answer = (await io.readLine(prompt)).trim().toLowerCase();
-  return answer === "" || answer === "y" || answer === "yes";
-}
-
-function writeRuntimeCommandFailure(
-  writeErr: (chunk: string) => void,
-  label: string,
-  command: { command: string; args: string[] },
-  error: unknown,
-): void {
-  writeErr(`${label}: ${commandToString(command)}\n`);
-  const details = commandErrorDetails(error);
-  if (details.length > 0) {
-    writeErr(`Details: ${details}\n`);
-  }
-  if (isPermissionError(error)) {
-    writeErr(
-      `Next: Use a user-writable npm global prefix, then run ${commandToString(command)} yourself.\n`,
-    );
-  }
-}
-
-function commandToString(command: { command: string; args: string[] }): string {
-  return [command.command, ...command.args].join(" ");
-}
-
-function runtimeDidStart(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "runtimeStarted" in error &&
-    error.runtimeStarted === true
-  );
-}
-
-function isMissingPathError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error.code === "ENOENT" || error.code === "ENOTDIR")
-  );
-}
-
-function isPermissionError(error: unknown): boolean {
-  const details = commandErrorDetails(error).toLowerCase();
-  return (
-    details.includes("eacces") || details.includes("eperm") || details.includes("permission denied")
-  );
+  return undefined;
 }
 
 async function runRuntimeLauncherCommandDefault(
@@ -914,139 +655,104 @@ async function runRuntimeLauncherCommandDefault(
   options: Parameters<RunSetupCommand>[2],
   runtimePlatform: NodeJS.Platform | string,
 ): Promise<SetupCommandResult> {
-  if (command !== "npx") {
-    return runCommandDefault(command, args, { ...options, shell: false });
+  if (command !== "npx") return runCommandDefault(command, args, { ...options, shell: false });
+  const okfhIdx = args.indexOf("okfh");
+  const pkgIdx = args.indexOf("--package");
+  const spec = args[pkgIdx + 1];
+  if (okfhIdx === -1 || pkgIdx === -1 || !spec)
+    throw new Error("Pinned runtime invocation is incomplete.");
+
+  const runtimeArgs = args.slice(okfhIdx + 1);
+  const localBin = resolveLocalPinnedRuntimeBin(spec, options.env);
+  if (localBin) {
+    try {
+      return await runCommandDefault(process.execPath, [localBin, ...runtimeArgs], {
+        ...options,
+        shell: false,
+      });
+    } catch (e) {
+      if (pack.commandExitCode(e) !== undefined) {
+        const err = e instanceof Error ? e : new Error(String(e));
+        throw Object.assign(err, { runtimeStarted: true });
+      }
+      throw e;
+    }
   }
 
-  const runtimeCommandIndex = args.indexOf("okfh");
-  const packageOptionIndex = args.indexOf("--package");
-  const packageSpec = args[packageOptionIndex + 1];
-  if (runtimeCommandIndex === -1 || packageOptionIndex === -1 || packageSpec === undefined) {
-    throw new Error("Pinned runtime invocation is incomplete.");
-  }
-  const wrappedArgs = [
-    ...args.slice(0, runtimeCommandIndex),
+  const wrapped = [
+    ...args.slice(0, okfhIdx),
     "--",
     "node",
     "-e",
     runtimeWrapperSource,
-    packageSpec,
-    ...args.slice(runtimeCommandIndex + 1),
+    spec,
+    ...runtimeArgs,
   ];
-
-  let executable = command;
-  let executionArgs = wrappedArgs;
+  let exe = command;
+  let execArgs = wrapped;
   if (runtimePlatform === "win32") {
-    const npx = await findExecutable(command, options.env);
-    if (npx === undefined) {
-      throw new Error("Could not find npx on PATH.");
-    }
+    const npx = await pack.findExecutable(command, options.env);
+    if (!npx) throw new Error("Could not find npx on PATH.");
     const npxCli = path.join(path.dirname(npx), "node_modules", "npm", "bin", "npx-cli.js");
-    try {
-      await access(npxCli);
-    } catch {
+    await access(npxCli).catch(() => {
       throw new Error(`Could not resolve the npx CLI from ${npx}.`);
-    }
-    executable = process.execPath;
-    executionArgs = [npxCli, ...wrappedArgs];
+    });
+    exe = process.execPath;
+    execArgs = [npxCli, ...wrapped];
   }
 
   try {
-    const result = await runCommandDefault(executable, executionArgs, {
-      ...options,
-      shell: false,
-    });
-    const markerIndex = result.stderr.indexOf(runtimeStartMarker);
-    if (markerIndex === -1) {
-      throw new Error("Pinned runtime did not start.");
-    }
-    return {
-      ...result,
-      stderr: result.stderr.slice(markerIndex + runtimeStartMarker.length),
-    };
-  } catch (error) {
-    const stderr = commandStderr(error);
-    const markerIndex = stderr.indexOf(runtimeStartMarker);
-    if (markerIndex === -1) {
-      throw error;
-    }
-    throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
+    const res = await runCommandDefault(exe, execArgs, { ...options, shell: false });
+    const idx = res.stderr.indexOf(runtimeStartMarker);
+    if (idx === -1) throw new Error("Pinned runtime did not start.");
+    return { ...res, stderr: res.stderr.slice(idx + runtimeStartMarker.length) };
+  } catch (e) {
+    const stderr = pack.commandStderr(e);
+    const idx = stderr.indexOf(runtimeStartMarker);
+    if (idx === -1) throw e;
+    const err = e instanceof Error ? e : new Error(String(e));
+    throw Object.assign(err, {
       runtimeStarted: true,
-      stderr: stderr.slice(markerIndex + runtimeStartMarker.length),
+      stderr: stderr.slice(idx + runtimeStartMarker.length),
     });
   }
 }
 
-async function runCommandDefault(
-  command: string,
+function parseCommandArgs(
   args: string[],
-  options: { cwd?: string | undefined; env: NodeJS.ProcessEnv; shell?: boolean | undefined },
-): Promise<SetupCommandResult> {
-  const { stdout, stderr } = await execFileAsync(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    maxBuffer: Number.MAX_SAFE_INTEGER,
-    shell: options.shell === true,
-    windowsHide: true,
-  });
-  return { stdout: String(stdout), stderr: String(stderr) };
-}
-
-function parseCommandArgs(args: string[]): ParsedCommandArgs {
+):
+  | { kind: "launch"; args: { workspaceRoot?: string; runtimeArgs: string[] } }
+  | { kind: "setup"; args: SetupArgs }
+  | { error: string } {
   if (args[0] === "launch") {
-    const parsed = parseRuntimeLauncherArgs(args.slice(1));
-    return "error" in parsed ? parsed : { kind: "launch", args: parsed };
-  }
-  const parsed = parseSetupArgs(args);
-  return "error" in parsed ? parsed : { kind: "setup", args: parsed };
-}
-
-// Hand-rolled because this parser stops at the first positional and passes the
-// rest through untouched (`launch check --json` needs no `--`). node:util
-// parseArgs has no passthrough mode, so it cannot express this.
-function parseRuntimeLauncherArgs(args: string[]): RuntimeLauncherArgs | { error: string } {
-  let workspaceRoot: string | undefined;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--") {
-      const runtimeArgs = args.slice(index + 1);
-      return runtimeArgs.length === 0
+    let workspaceRoot: string | undefined;
+    const rest = args.slice(1);
+    const okLaunch = (runtimeArgs: string[]) =>
+      runtimeArgs.length === 0
         ? { error: "launch requires runtime arguments." }
-        : { ...(workspaceRoot === undefined ? {} : { workspaceRoot }), runtimeArgs };
-    }
-    if (arg === "--workspace") {
-      workspaceRoot = args[index + 1];
-      if (workspaceRoot === undefined || workspaceRoot.length === 0) {
-        return { error: "--workspace requires a value." };
+        : {
+            kind: "launch" as const,
+            args: { ...(workspaceRoot ? { workspaceRoot } : {}), runtimeArgs },
+          };
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--") return okLaunch(rest.slice(i + 1));
+      if (arg === "--workspace") {
+        workspaceRoot = rest[++i];
+        if (!workspaceRoot) return { error: "--workspace requires a value." };
+        continue;
       }
-      index += 1;
-      continue;
-    }
-    if (arg?.startsWith("--workspace=")) {
-      workspaceRoot = arg.slice("--workspace=".length);
-      if (workspaceRoot.length === 0) {
-        return { error: "--workspace requires a value." };
+      if (arg?.startsWith("--workspace=")) {
+        workspaceRoot = arg.slice("--workspace=".length);
+        if (!workspaceRoot) return { error: "--workspace requires a value." };
+        continue;
       }
-      continue;
+      return okLaunch(rest.slice(i));
     }
-    return {
-      ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
-      runtimeArgs: args.slice(index),
-    };
+    return { error: "launch requires runtime arguments." };
   }
 
-  return { error: "launch requires runtime arguments." };
-}
-
-function parseSetupArgs(args: string[]): SetupArgs | { error: string } {
-  let values: {
-    "dry-run"?: boolean;
-    "runtime-only"?: boolean;
-    "verify-remote"?: boolean;
-    yes?: boolean;
-    agents?: string;
-  };
+  let values: Record<string, string | boolean | undefined>;
   try {
     ({ values } = parseArgs({
       args,
@@ -1059,59 +765,38 @@ function parseSetupArgs(args: string[]): SetupArgs | { error: string } {
         agents: { type: "string" },
       },
     }));
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "Invalid setup options." };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : "Invalid setup options." };
   }
-
-  const selection =
-    values.agents === undefined ? { kind: "default" as const } : parseAgentSelection(values.agents);
-  if (selection === undefined) {
-    return { error: invalidAgentsMessage };
-  }
-
-  return {
-    cleanupOnly: values["runtime-only"] === true,
-    dryRun: values["dry-run"] === true,
-    verifyRemote: values["verify-remote"] === true,
-    yes: values.yes === true,
-    selection,
-  };
-}
-
-function parseAgentSelection(input: string): AgentSelection | undefined {
-  if (input === "auto") {
-    return { kind: "auto" };
-  }
-  const agents = new Set<SetupAgentId>();
-  for (const value of input.split(",").map((agent) => agent.trim())) {
-    if (!isSetupAgentId(value)) {
-      return undefined;
+  let selection: AgentSelection | undefined = { kind: "default" };
+  const rawAgents = typeof values.agents === "string" ? values.agents : undefined;
+  if (rawAgents !== undefined) {
+    if (rawAgents === "auto") selection = { kind: "auto" };
+    else {
+      const agents = new Set<SetupAgentId>();
+      const validIds = new Set<string>(
+        pack.supportedNativeIntegrationProfiles.map((p: NativeIntegrationProfile) => p.id),
+      );
+      for (const val of rawAgents.split(",").map((s) => s.trim())) {
+        if (!validIds.has(val)) {
+          selection = undefined;
+          break;
+        }
+        agents.add(val as SetupAgentId);
+      }
+      selection = selection && agents.size > 0 ? { kind: "explicit", agents } : undefined;
     }
-    agents.add(value);
   }
-  return agents.size > 0 ? { kind: "explicit", agents } : undefined;
-}
-
-function isSetupAgentId(value: string): value is SetupAgentId {
-  return setupAgentProfiles.some((profile) => profile.id === value);
-}
-
-function isSelected(
-  profile: SetupAgentProfile,
-  detected: boolean,
-  cleanupOnly: boolean,
-  selection: AgentSelection,
-): boolean {
-  if (cleanupOnly || !detected) {
-    return false;
-  }
-  if (selection.kind === "explicit") {
-    return selection.agents.has(profile.id);
-  }
-  return profile.defaultSelected;
-}
-
-function parseNodeMajorVersion(version: string): number | undefined {
-  const match = /^v?(\d+)(?:\.|$)/.exec(version);
-  return match === null ? undefined : Number.parseInt(match[1] ?? "", 10);
+  if (!selection)
+    return { error: "Setup agents must be: auto, claude, codex, opencode, pi, hermes, openclaw." };
+  return {
+    kind: "setup",
+    args: {
+      cleanupOnly: values["runtime-only"] === true,
+      dryRun: values["dry-run"] === true,
+      verifyRemote: values["verify-remote"] === true,
+      yes: values.yes === true,
+      selection,
+    },
+  };
 }

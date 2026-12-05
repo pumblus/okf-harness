@@ -1,10 +1,13 @@
 import { writeFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { loadWorkspaceConfig } from "../src/config/index.js";
-import { conceptIdFromPath, scanConcepts } from "../src/okf/concepts.js";
-import { okfDocumentView } from "../src/okf/document.js";
-import { parseMarkdownFrontmatter } from "../src/okf/frontmatter.js";
-import { parseBareReferenceTargets } from "../src/okf/links.js";
+import {
+  conceptIdFromPath,
+  loadWorkspaceConfig,
+  okfDocumentView,
+  parseBareReferenceTargets,
+  parseMarkdownFrontmatter,
+  scanConcepts,
+} from "../src/okf.js";
 import { copyValidWorkspace, validWorkspaceFixture } from "./helpers.js";
 
 describe("OKF markdown parsing", () => {

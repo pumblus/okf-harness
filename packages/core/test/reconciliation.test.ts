@@ -1,14 +1,15 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkWorkspace } from "../src/check/index.js";
-import { lintWorkspace } from "../src/lint/index.js";
-import { addSource, type SourceAddResult } from "../src/source/index.js";
 import {
+  addSource,
+  checkWorkspace,
   clearReconciliation,
+  lintWorkspace,
   readReconciliationLedger,
   reconciliationLedgerPath,
-} from "../src/source/reconciliation.js";
+  type SourceAddResult,
+} from "../src/index.js";
 import { copyValidWorkspace } from "./helpers.js";
 
 async function addRevision(

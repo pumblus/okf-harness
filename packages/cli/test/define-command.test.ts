@@ -1,10 +1,13 @@
 import path from "node:path";
-import { Command } from "commander";
 import { describe, expect, it } from "vitest";
-import { type CommandDeclaration, defineCommand } from "../src/define-command.js";
-import { handleCliError } from "../src/errors/index.js";
-import { parseIntegerOption } from "../src/options/index.js";
-import type { CliIo } from "../src/types.js";
+import {
+  type CliIo,
+  Command,
+  type CommandDeclaration,
+  defineCommand,
+  handleCliError,
+  parseIntegerOption,
+} from "../src/router.js";
 import { makeTempDir } from "./helpers.js";
 
 const fakeDeclaration: CommandDeclaration = {

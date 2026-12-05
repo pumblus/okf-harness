@@ -8,7 +8,7 @@ import {
 } from "@okf-harness/agent-pack";
 import { harnessRuntimeVersion } from "@okf-harness/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type RunExecutable, runDoctor } from "../src/doctor/index.js";
+import { type RunExecutable, runDoctor } from "../src/doctor.js";
 import { runCli } from "../src/index.js";
 import {
   makeTempDir as mkdtemp,

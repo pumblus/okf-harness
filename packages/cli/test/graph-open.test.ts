@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type GraphOpenError, type GraphOpenRunner, openGraphReport } from "../src/graph-open.js";
+import { type GraphOpenError, type GraphOpenRunner, openGraphReport } from "../src/router.js";
 
 describe("@okf-harness/cli graph report opener", () => {
   it("opens Windows graph reports through cmd start with paths kept as arguments", async () => {

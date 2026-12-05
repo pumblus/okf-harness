@@ -1,7 +1,7 @@
 import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildWorkspaceGraph } from "../src/graph/index.js";
+import { buildWorkspaceGraph } from "../src/index.js";
 import { copyValidWorkspace } from "./helpers.js";
 
 describe("OKF graph builder", () => {

@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { loadWorkspaceConfig, parseWorkspaceConfig } from "../src/config/index.js";
+import { loadWorkspaceConfig, parseWorkspaceConfig } from "../src/index.js";
 import { validWorkspaceFixture } from "./helpers.js";
 
 describe("workspace config", () => {
