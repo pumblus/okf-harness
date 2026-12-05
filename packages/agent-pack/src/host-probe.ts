@@ -1,17 +1,14 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
-
 import {
   collectShadowingGlobalInstalls,
   type DetectedShadowingGlobalInstall,
   isShadowingOkfhExecutable,
   type NativeInstallCommand,
+  type NativeIntegrationProbeResult,
   parseGlobalPackageVersion,
-  shadowingBootstrapProfile,
-  shadowingRuntimeProfile,
-} from "./integrations.js";
-import type { NativeIntegrationProbeResult } from "./verification.js";
+} from "./profiles.js";
 
 export type ProbeRunner = (
   command: string,
@@ -23,60 +20,36 @@ export type ProbeRunner = (
   },
 ) => Promise<{ stdout: string; stderr: string; exitCode?: number | undefined }>;
 
-/**
- * Finds an executable on PATH. The lookup policy is shared by setup, doctor,
- * and refresh guidance: the bare command name is checked first, then PATHEXT
- * variants (lowercase and uppercase), so every surface answers the same
- * "is this executable on the host" question the same way.
- */
 export async function findExecutable(
   command: string,
   env: NodeJS.ProcessEnv,
   accept: (executablePath: string) => boolean = () => true,
 ): Promise<string | undefined> {
-  const pathValue = env.PATH ?? "";
-  for (const directory of pathValue.split(path.delimiter).filter((entry) => entry.length > 0)) {
-    for (const candidate of executableCandidates(command, env)) {
-      const candidatePath = path.join(directory, candidate);
-      if ((await isExecutableFile(candidatePath)) && accept(candidatePath)) {
-        return candidatePath;
+  const exts = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  const candidates = [
+    command,
+    ...exts.map((e) => `${command}${e}`),
+    ...exts.map((e) => `${command}${e.toUpperCase()}`),
+  ];
+  for (const dir of (env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    for (const c of candidates) {
+      const p = path.join(dir, c);
+      try {
+        if ((await stat(p)).isFile()) {
+          await access(p, constants.X_OK);
+          if (accept(p)) return p;
+        }
+      } catch {
+        // continue search
       }
     }
   }
   return undefined;
 }
 
-function executableCandidates(command: string, env: NodeJS.ProcessEnv): string[] {
-  const pathext = (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
-    .split(";")
-    .map((extension) => extension.trim().toLowerCase())
-    .filter((extension) => extension.length > 0);
-  return [
-    command,
-    ...pathext.map((extension) => `${command}${extension}`),
-    ...pathext.map((extension) => `${command}${extension.toUpperCase()}`),
-  ];
-}
-
-async function isExecutableFile(filePath: string): Promise<boolean> {
-  try {
-    const entry = await stat(filePath);
-    if (!entry.isFile()) {
-      return false;
-    }
-    await access(filePath, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Runs the probe commands of a native integration verification definition in
- * order, shaping each result for {@link verifyNativeIntegration}: a successful
- * run reports `exitCode ?? 0`, a thrown error reports the captured exit code
- * when one can be read, and the first nonzero or failed probe stops the loop.
- */
 export async function probeCommands(
   commands: readonly NativeInstallCommand[],
   run: ProbeRunner,
@@ -86,93 +59,65 @@ export async function probeCommands(
     onProbe?: (command: NativeInstallCommand) => void;
   },
 ): Promise<NativeIntegrationProbeResult[]> {
-  const probeResults: NativeIntegrationProbeResult[] = [];
-  for (const probeCommand of commands) {
-    options.onProbe?.(probeCommand);
-    const invocation = options.invocation(probeCommand.command);
+  const results: NativeIntegrationProbeResult[] = [];
+  for (const cmd of commands) {
+    options.onProbe?.(cmd);
+    const inv = options.invocation(cmd.command);
     try {
-      const result = await run(invocation.command, probeCommand.args, {
-        ...(invocation.cwd === undefined ? {} : { cwd: invocation.cwd }),
+      const r = await run(inv.command, cmd.args, {
+        ...(inv.cwd === undefined ? {} : { cwd: inv.cwd }),
         env: options.env,
-        shell: invocation.shell,
+        shell: inv.shell,
       });
-      probeResults.push({ stdout: result.stdout, exitCode: result.exitCode ?? 0 });
-      if ((result.exitCode ?? 0) !== 0) {
-        break;
-      }
+      const exitCode = r.exitCode ?? 0;
+      results.push({ stdout: r.stdout, exitCode });
+      if (exitCode !== 0) break;
     } catch (error) {
       const exitCode = commandExitCode(error);
-      probeResults.push({ stdout: "", ...(exitCode === undefined ? {} : { exitCode }) });
+      results.push({ stdout: "", ...(exitCode === undefined ? {} : { exitCode }) });
       break;
     }
   }
-  return probeResults;
+  return results;
 }
 
-const WINDOWS_SHELL_ALLOWLIST = ["git", "npm", "okfh", "pnpm"] as const;
-
-/**
- * Whether a command must run through a shell on Windows. The allowlist is the
- * union of the surfaces that need it (setup, doctor), so no caller decides
- * differently about the same executable.
- */
-export function shouldUseWindowsShell(
-  runtimePlatform: NodeJS.Platform | string,
+const WIN_SHELL_ALLOWLIST = new Set(["git", "npm", "okfh", "pnpm"]);
+export const shouldUseWindowsShell = (
+  platform: NodeJS.Platform | string,
   executable: string,
-): boolean {
-  return (
-    runtimePlatform === "win32" &&
-    (WINDOWS_SHELL_ALLOWLIST as readonly string[]).includes(executable)
-  );
-}
+): boolean => platform === "win32" && WIN_SHELL_ALLOWLIST.has(executable);
 
-/**
- * The single Windows invocation strategy for resolved executables: a `.cmd`
- * or `.bat` file runs through a shell from its own directory (where the shell
- * can resolve the bare name), anything else runs directly by its resolved
- * path. Non-Windows platforms always run the resolved path directly.
- */
+export const pathApiFor = (platform: NodeJS.Platform | string): typeof path.posix =>
+  platform === "win32" ? path.win32 : path.posix;
+
 export function windowsShellInvocation(
   command: string,
   executablePath: string | undefined,
   runtimePlatform: NodeJS.Platform | string,
 ): { command: string; cwd?: string; shell: boolean } {
   const resolved = executablePath ?? command;
-  const pathApi = pathApiFor(runtimePlatform);
+  const api = pathApiFor(runtimePlatform);
+  const ext = executablePath ? api.extname(executablePath).toLowerCase() : "";
   const shell =
     runtimePlatform === "win32" &&
     executablePath !== undefined &&
-    [".bat", ".cmd"].includes(pathApi.extname(executablePath).toLowerCase());
+    (ext === ".bat" || ext === ".cmd");
   return {
-    command: shell ? pathApi.basename(resolved) : resolved,
-    ...(shell ? { cwd: pathApi.dirname(resolved) } : {}),
+    command: shell ? api.basename(resolved) : resolved,
+    ...(shell ? { cwd: api.dirname(resolved) } : {}),
     shell,
   };
 }
 
-export function pathApiFor(runtimePlatform: NodeJS.Platform | string): typeof path.posix {
-  return runtimePlatform === "win32" ? path.win32 : path.posix;
-}
-
-type HostProbeShadowingOptions = {
+export async function detectShadowingGlobalInstalls(options: {
   env: NodeJS.ProcessEnv;
   runCommand: ProbeRunner;
   runtimePlatform: NodeJS.Platform | string;
-};
-
-/**
- * Detects shadowing global installs (a leftover global executable or globally
- * installed bootstrap package) using the shared shadowing profiles. Setup and
- * doctor both delegate here; only their presentation differs.
- */
-export async function detectShadowingGlobalInstalls(
-  options: HostProbeShadowingOptions,
-): Promise<DetectedShadowingGlobalInstall[]> {
+}): Promise<DetectedShadowingGlobalInstall[]> {
   const [executablePath, bootstrapVersion] = await Promise.all([
-    findExecutable(shadowingRuntimeProfile.executable, options.env, isShadowingOkfhExecutable),
-    detectGlobalPackageVersion(shadowingBootstrapProfile.packageName, options),
+    findExecutable("okfh", options.env, isShadowingOkfhExecutable),
+    detectGlobalPackageVersion("@pumblus/okf-harness", options),
   ]);
-
   return collectShadowingGlobalInstalls({
     ...(executablePath === undefined ? {} : { executablePath }),
     ...(bootstrapVersion === undefined ? {} : { bootstrapVersion }),
@@ -181,66 +126,49 @@ export async function detectShadowingGlobalInstalls(
 
 export async function detectGlobalPackageVersion(
   packageName: string,
-  options: HostProbeShadowingOptions,
+  options: {
+    env: NodeJS.ProcessEnv;
+    runCommand: ProbeRunner;
+    runtimePlatform: NodeJS.Platform | string;
+  },
 ): Promise<string | undefined> {
-  const args = ["ls", "-g", packageName, "--json", "--depth=0"];
   try {
-    const result = await options.runCommand("npm", args, {
+    const r = await options.runCommand("npm", ["ls", "-g", packageName, "--json", "--depth=0"], {
       env: options.env,
       shell: shouldUseWindowsShell(options.runtimePlatform, "npm"),
     });
-    return parseGlobalPackageVersion(result.stdout, packageName);
+    return parseGlobalPackageVersion(r.stdout, packageName);
   } catch (error) {
     return parseGlobalPackageVersion(commandStdout(error), packageName);
   }
 }
 
-/** Reads a numeric process exit code from a thrown command error. */
 export function commandExitCode(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) {
-    return undefined;
-  }
-  if ("exitCode" in error && typeof error.exitCode === "number") {
-    return error.exitCode;
-  }
-  return "code" in error && typeof error.code === "number" ? error.code : undefined;
+  const e = error as { exitCode?: unknown; code?: unknown } | null;
+  if (typeof e !== "object" || e === null) return undefined;
+  if (typeof e.exitCode === "number") return e.exitCode;
+  return typeof e.code === "number" ? e.code : undefined;
 }
 
-/** Reads captured stdout from a thrown command error. */
-export function commandStdout(error: unknown): string {
-  return typeof error === "object" &&
-    error !== null &&
-    "stdout" in error &&
-    typeof error.stdout === "string"
-    ? error.stdout
-    : "";
-}
+export const commandStdout = (error: unknown): string => {
+  const v = (error as { stdout?: unknown } | null)?.stdout;
+  return typeof v === "string" ? v : "";
+};
 
-/** Reads captured stderr from a thrown command error. */
-export function commandStderr(error: unknown): string {
-  return typeof error === "object" &&
-    error !== null &&
-    "stderr" in error &&
-    typeof error.stderr === "string"
-    ? error.stderr
-    : "";
-}
+export const commandStderr = (error: unknown): string => {
+  const v = (error as { stderr?: unknown } | null)?.stderr;
+  return typeof v === "string" ? v : "";
+};
 
-/** Composes the message and captured output of a thrown command error. */
 export function commandErrorDetails(error: unknown): string {
   if (error instanceof Error) {
-    const output = [commandStdout(error), commandStderr(error)].filter(Boolean).join("\n").trim();
-    return output.length > 0 ? `${error.message}\n${output}` : error.message;
+    const out = [commandStdout(error), commandStderr(error)].filter(Boolean).join("\n").trim();
+    return out.length > 0 ? `${error.message}\n${out}` : error.message;
   }
   return String(error);
 }
 
-/** Reads a string error code such as `ENOENT` from a thrown error. */
 export function nodeErrorCode(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-
-  const code = (error as { code?: unknown }).code;
+  const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" ? code : undefined;
 }

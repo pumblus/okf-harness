@@ -30,39 +30,40 @@ export {
   windowsShellInvocation,
 } from "./host-probe.js";
 export type {
+  AgentAdapter,
+  AgentInstallTarget,
+  BootstrapAgent,
+  BootstrapDistribution,
+  BootstrapRenderProfile,
   DetectedShadowingGlobalInstall,
   NativeInstallCommand,
   NativeIntegrationId,
+  NativeIntegrationProbeResult,
   NativeIntegrationProfile,
-} from "./integrations.js";
+  NativeIntegrationVerificationDefinition,
+  NativeIntegrationVerificationOutcome,
+  NativeIntegrationVerificationReason,
+  NativeIntegrationVerificationResult,
+} from "./profiles.js";
 export {
+  bootstrapDistributionProfile,
   collectShadowingGlobalInstalls,
   isShadowingOkfhExecutable,
   nativeIntegrationProfile,
   parseGlobalPackageVersion,
   shadowingGlobalInstallCleanupCommand,
   supportedNativeIntegrationProfiles,
-} from "./integrations.js";
-export type {
-  NativeIntegrationProbeResult,
-  NativeIntegrationVerificationDefinition,
-  NativeIntegrationVerificationOutcome,
-  NativeIntegrationVerificationReason,
-  NativeIntegrationVerificationResult,
-} from "./verification.js";
-export { verifyNativeIntegration } from "./verification.js";
-
-import { findExecutable } from "./host-probe.js";
-import type {
-  AgentAdapter,
-  AgentInstallTarget,
-  BootstrapAgent,
-  BootstrapDistribution,
-  BootstrapRenderProfile,
+  verifyNativeIntegration,
 } from "./profiles.js";
+
+import { findExecutable, nodeErrorCode } from "./host-probe.js";
 import {
+  type AgentAdapter,
+  type AgentInstallTarget,
   adapterProfiles,
   agentAdapters,
+  type BootstrapAgent,
+  type BootstrapDistribution,
   bootstrapAgentProfiles,
   bootstrapAgents,
   bootstrapDistributionProfile,
@@ -73,33 +74,12 @@ import {
   skillName,
 } from "./profiles.js";
 
-export const packageInfo = {
-  name: "@okf-harness/agent-pack",
-  role: "agent-pack",
-} as const;
-
+export const packageInfo = { name: "@okf-harness/agent-pack", role: "agent-pack" } as const;
 export type PackageInfo = typeof packageInfo;
-
-export type {
-  AgentAdapter,
-  AgentInstallTarget,
-  BootstrapAgent,
-  BootstrapDistribution,
-  BootstrapRenderProfile,
-} from "./profiles.js";
-export { bootstrapDistributionProfile } from "./profiles.js";
 export const supportedBootstrapAgents: BootstrapAgent[] = [...bootstrapAgents];
 
-export type RenderedAgentFile = {
-  path: string;
-  contents: string;
-};
-
-export type RenderAgentAdapterOptions = {
-  adapter: AgentAdapter;
-  version?: string;
-};
-
+export type RenderedAgentFile = { path: string; contents: string };
+export type RenderAgentAdapterOptions = { adapter: AgentAdapter; version?: string };
 export type RenderedAgentAdapter = {
   adapter: AgentAdapter;
   files: RenderedAgentFile[];
@@ -108,26 +88,15 @@ export type RenderedAgentAdapter = {
   managedBlockStart: string;
   managedBlockEnd: string;
 };
-
 export type ManagedBlockAction = "created" | "inserted" | "replaced" | "unchanged";
-
-export type ManagedBlockResult = {
-  path: string;
-  action: ManagedBlockAction;
-};
-
-export type AgentInstallConflict = {
-  path: string;
-  reason: string;
-};
-
+export type ManagedBlockResult = { path: string; action: ManagedBlockAction };
+export type AgentInstallConflict = { path: string; reason: string };
 export type InstallAgentAdaptersOptions = {
   workspaceRoot: string;
   adapter: AgentInstallTarget;
   dryRun?: boolean;
   force?: boolean;
 };
-
 export type InstallAgentAdaptersResult = {
   adapter: AgentInstallTarget;
   dryRun: boolean;
@@ -140,46 +109,29 @@ export type InstallAgentAdaptersResult = {
   conflicts: AgentInstallConflict[];
   managedBlocks: ManagedBlockResult[];
 };
-
-export type RenderBootstrapAgentOptions = {
-  agent: BootstrapAgent;
-  version?: string;
-};
-
+export type RenderBootstrapAgentOptions = { agent: BootstrapAgent; version?: string };
 export type RenderBootstrapDistributionOptions = {
   distribution: BootstrapDistribution;
   version?: string;
 };
-
 export type RenderedBootstrapDistribution = {
   distribution: BootstrapDistribution;
   files: RenderedAgentFile[];
 };
-
 export type BootstrapStatusState =
   | "missing"
   | "installed"
   | "version-drifted"
   | "unmanaged-conflict"
   | "unwritable-target";
-
 export type BootstrapVersionDrift = "older" | "newer" | "unknown";
-
 export type BootstrapAgentDetection = {
   agent: BootstrapAgent;
   label: string;
   detected: boolean;
-  executable: {
-    command: string;
-    detected: boolean;
-    path?: string;
-  };
-  userStateDirectory: {
-    path: string;
-    detected: boolean;
-  };
+  executable: { command: string; detected: boolean; path?: string };
+  userStateDirectory: { path: string; detected: boolean };
 };
-
 export type BootstrapStatus = {
   agent: BootstrapAgent;
   skillName: string;
@@ -198,16 +150,8 @@ export type BootstrapStatus = {
   conflictPath?: string;
   blockedPath?: string;
 };
-
-export type BootstrapAgentOptions = {
-  agent: BootstrapAgent;
-  env?: NodeJS.ProcessEnv;
-};
-
-export type BootstrapLifecycleOptions = BootstrapAgentOptions & {
-  dryRun?: boolean;
-};
-
+export type BootstrapAgentOptions = { agent: BootstrapAgent; env?: NodeJS.ProcessEnv };
+export type BootstrapLifecycleOptions = BootstrapAgentOptions & { dryRun?: boolean };
 export type BootstrapLifecycleResult = {
   agent: BootstrapAgent;
   dryRun: boolean;
@@ -221,29 +165,41 @@ export type BootstrapLifecycleResult = {
   conflicts: AgentInstallConflict[];
 };
 
-type BootstrapTarget = {
-  agent: BootstrapAgent;
-  targetDirectory: string;
-  skillsDirectory: string;
-  skillName: string;
-  skillDirectory: string;
-  skillPath: string;
-  expectedVersion: string;
-};
-
-const packageVersion = JSON.parse(
-  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-) as { version: string };
+const packageVersion = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
 const managedBlockStart = "<!-- OKF Harness: start -->";
 const managedBlockEnd = "<!-- OKF Harness: end -->";
 const legacyBootstrapSkillName = "okf-harness-bootstrap";
+const templateCache = new Map<string, string>();
+
+function cachedTemplate(relUrl: string): string {
+  let text = templateCache.get(relUrl);
+  if (text === undefined) {
+    text = readFileSync(new URL(relUrl, import.meta.url), "utf8");
+    templateCache.set(relUrl, text);
+  }
+  return text;
+}
 
 export function renderAgentAdapter(options: RenderAgentAdapterOptions): RenderedAgentAdapter {
-  const version = options.version ?? packageVersion.version;
+  const version = options.version ?? packageVersion;
   const profile = adapterProfiles[options.adapter];
+  const rootContents = `# OKF Harness workspace\n\n${managedBlockStart}\nThis repository is an OKF Harness workspace.\n\n${profile.routeLabel}\n\n- \`${profile.routePrefix}okf-harness\` for setup, check, ingest, answer, and graph workflows.\n\nRules:\n\n- \`raw/sources/\` is immutable. Never edit source files.\n- \`wiki/\` is the OKF bundle and may be edited by the agent.\n- Use \`okfh --json\` through the local shell for deterministic harness operations.\n- Desktop App and TUI sessions use the same local shell command workflow.\n- If \`okfh\` or shell access fails, run \`okfh doctor --json\` when possible and report the failed checks.\n- Run \`okfh check --workspace <workspace> --json\` after modifying wiki files.\n- Review changed files before final response after any file changes.\n${managedBlockEnd}\n`;
+  const skillContents = `---\nname: ${skillName}\ndescription: ${skillDescription}\nlicense: Apache-2.0\ncompatibility: Designed for Claude Code and Codex with local shell command access. Requires the okfh CLI.\nmetadata:\n  okf-harness-version: "${version}"\n  okf-harness-managed: "true"\n  okf-harness-entrypoint: "workspace"\n---\n\n${cachedTemplate("../templates/okf-harness/SKILL.md")}`;
+
   return {
     adapter: options.adapter,
-    files: [renderRootGuidance(options.adapter), ...renderSkillFiles(options.adapter, version)],
+    files: [
+      { path: profile.rootGuidancePath, contents: rootContents },
+      { path: `${profile.skillRoot}/${skillName}/SKILL.md`, contents: skillContents },
+      ...referenceTemplatePaths.map((tp) => ({
+        path: `${profile.skillRoot}/${skillName}/references/${tp}`,
+        contents: cachedTemplate(`../templates/okf-harness/references/${tp}`),
+      })),
+    ],
     rootGuidancePath: profile.rootGuidancePath,
     skillRoot: profile.skillRoot,
     managedBlockStart,
@@ -251,33 +207,55 @@ export function renderAgentAdapter(options: RenderAgentAdapterOptions): Rendered
   };
 }
 
-export function renderBootstrapAgent(
+export const renderBootstrapAgent = (
   options: RenderBootstrapAgentOptions,
-): RenderedBootstrapDistribution {
-  return renderBootstrapDistribution(distributionRenderOptions(options.agent, options.version));
-}
-
-function renderBootstrapDistribution(
-  options: RenderBootstrapDistributionOptions,
-): RenderedBootstrapDistribution {
-  const version = options.version ?? packageVersion.version;
-  return {
-    distribution: options.distribution,
-    files: renderHostSkillFiles(options.distribution, version),
-  };
-}
-
-export function renderPortableAgent(
+): RenderedBootstrapDistribution => renderHostDist(options.agent, options.version);
+export const renderPortableAgent = (
   options: { version?: string } = {},
-): RenderedBootstrapDistribution {
-  return renderBootstrapDistribution(distributionRenderOptions("portable", options.version));
-}
+): RenderedBootstrapDistribution => renderHostDist("portable", options.version);
 
-function distributionRenderOptions(
+function renderHostDist(
   distribution: BootstrapDistribution,
-  version: string | undefined,
-): RenderBootstrapDistributionOptions {
-  return version === undefined ? { distribution } : { distribution, version };
+  version = packageVersion,
+): RenderedBootstrapDistribution {
+  const profile = bootstrapDistributionProfile(distribution);
+  const vars: Record<string, string> = {
+    runtimeVersion: version,
+    intentAgent: profile.intentAgent,
+    inferSubjects: profile.inferSubjects,
+    agentTargetClause: profile.agentTargetClause,
+    agentsTarget: profile.agentsTarget,
+    guidanceWrite: profile.guidanceWrite,
+    workspaceInvocation: profile.workspaceInvocation,
+    freshSession: profile.freshSession,
+    repairIntent: profile.repairIntent,
+    repairAgentTargetClause: profile.repairAgentTargetClause,
+    repairInvokedGuidance: profile.repairInvokedGuidance,
+    currentGuidanceState: profile.currentGuidanceState,
+    managedGuidance: profile.managedGuidance,
+    guidanceMissingState: profile.guidanceMissingState,
+  };
+  const fill = (rel: string) => {
+    let out = cachedTemplate(`../templates/okf-harness-bootstrap/${rel}`);
+    for (const [k, v] of Object.entries(vars)) out = out.replaceAll(`{{${k}}}`, v);
+    return out;
+  };
+  const distMeta =
+    distribution === "portable"
+      ? `  okf-harness-distribution: "portable"`
+      : `  okf-harness-agent: "${distribution}"`;
+  const skillMd = `---\nname: ${skillName}\ndescription: ${profile.description}\nlicense: Apache-2.0\ncompatibility: ${profile.compatibility}\nmetadata:\n  okf-harness-version: "${version}"\n  okf-harness-managed: "true"\n  okf-harness-entrypoint: "host"\n${distMeta}\n---\n\n${fill("SKILL.md")}`;
+
+  return {
+    distribution,
+    files: [
+      { path: `skills/${skillName}/SKILL.md`, contents: skillMd },
+      ...bootstrapReferenceTemplatePaths.map((tp) => ({
+        path: `skills/${skillName}/references/${tp}`,
+        contents: fill(`references/${tp}`),
+      })),
+    ],
+  };
 }
 
 export async function detectBootstrapAgent(
@@ -285,24 +263,21 @@ export async function detectBootstrapAgent(
 ): Promise<BootstrapAgentDetection> {
   const env = options.env ?? process.env;
   const profile = bootstrapAgentProfiles[options.agent];
-  const stateDirectory = resolveBootstrapStateDirectory(options.agent, env);
-  const [executablePath, userStateDirectoryDetected] = await Promise.all([
+  const stateDir = resolveDir(env, profile.stateDirectoryEnv, profile.stateDirectory);
+  const [execPath, stateDetected] = await Promise.all([
     findExecutable(profile.command, env),
-    directoryExists(stateDirectory),
+    isDir(stateDir),
   ]);
   return {
     agent: options.agent,
     label: profile.label,
-    detected: executablePath !== undefined || userStateDirectoryDetected,
+    detected: execPath !== undefined || stateDetected,
     executable: {
       command: profile.command,
-      detected: executablePath !== undefined,
-      ...(executablePath === undefined ? {} : { path: executablePath }),
+      detected: execPath !== undefined,
+      ...(execPath === undefined ? {} : { path: execPath }),
     },
-    userStateDirectory: {
-      path: stateDirectory,
-      detected: userStateDirectoryDetected,
-    },
+    userStateDirectory: { path: stateDir, detected: stateDetected },
   };
 }
 
@@ -312,270 +287,15 @@ export async function installAgentAdapters(
   const workspaceRoot = path.resolve(options.workspaceRoot);
   const dryRun = options.dryRun === true;
   const force = options.force === true;
-  const plan = createInstallResult(options.adapter, dryRun);
-
-  await planAgentAdapterWrites(workspaceRoot, options.adapter, {
-    dryRun: true,
-    force,
-    result: plan,
-  });
-
-  if (dryRun || plan.conflicts.length > 0) {
-    return plan;
-  }
-
-  const result = createInstallResult(options.adapter, false);
-  await planAgentAdapterWrites(workspaceRoot, options.adapter, { dryRun: false, force, result });
-
+  const plan = emptyInstallResult(options.adapter, dryRun);
+  await runAdapterPlan(workspaceRoot, options.adapter, { dryRun: true, force, result: plan });
+  if (dryRun || plan.conflicts.length > 0) return plan;
+  const result = emptyInstallResult(options.adapter, false);
+  await runAdapterPlan(workspaceRoot, options.adapter, { dryRun: false, force, result });
   return result;
 }
 
-export async function readBootstrapAgentStatus(
-  options: BootstrapAgentOptions,
-): Promise<BootstrapStatus> {
-  const target = bootstrapTarget(options);
-  const detection = await detectBootstrapAgent(options);
-  const pathIssue = await bootstrapPathIssue(target);
-  if (pathIssue !== undefined) {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: pathIssue.state,
-      managed: false,
-      reason: pathIssue.reason,
-      ...(pathIssue.state === "unmanaged-conflict"
-        ? { conflictPath: pathIssue.path }
-        : { blockedPath: pathIssue.path }),
-    });
-  }
-
-  const contents = await readOptionalTextFile(target.skillPath);
-  if (contents === undefined) {
-    if (await directoryHasEntries(target.skillDirectory)) {
-      return createBootstrapStatus({
-        ...target,
-        detection,
-        state: "unmanaged-conflict",
-        managed: false,
-        reason: "Host skill directory exists without a managed SKILL.md.",
-      });
-    }
-    return createBootstrapStatus({ ...target, detection, state: "missing", managed: false });
-  }
-
-  const frontmatter = frontmatterBlock(contents);
-  const managed =
-    frontmatter !== undefined &&
-    frontmatterMetadataValue(frontmatter, "okf-harness-managed") === "true";
-  if (!managed) {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: "unmanaged-conflict",
-      managed: false,
-      reason: "Existing host skill is not marked as OKF Harness managed.",
-    });
-  }
-
-  const actualVersion = frontmatterMetadataValue(frontmatter, "okf-harness-version");
-  const entrypoint = frontmatterMetadataValue(frontmatter, "okf-harness-entrypoint");
-  const skillAgent = frontmatterMetadataValue(frontmatter, "okf-harness-agent");
-  if (entrypoint !== undefined && entrypoint !== "host") {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: "unmanaged-conflict",
-      managed: true,
-      actualVersion,
-      entrypoint,
-      reason: `Managed skill is marked as ${entrypoint}, not host.`,
-    });
-  }
-  if (skillAgent !== undefined && skillAgent !== options.agent) {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: "unmanaged-conflict",
-      managed: true,
-      actualVersion,
-      entrypoint,
-      reason: `Managed skill is marked for ${skillAgent}, not ${options.agent}.`,
-    });
-  }
-
-  if (
-    actualVersion !== target.expectedVersion ||
-    entrypoint !== "host" ||
-    skillAgent !== target.agent
-  ) {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: "version-drifted",
-      managed: true,
-      actualVersion,
-      entrypoint,
-      versionDrift: versionDrift(actualVersion, target.expectedVersion),
-      reason:
-        entrypoint !== "host"
-          ? "Managed skill is missing host entrypoint metadata."
-          : skillAgent !== target.agent
-            ? `Managed skill is missing ${bootstrapAgentProfiles[target.agent].label} agent metadata.`
-            : undefined,
-    });
-  }
-
-  const renderedDrift = await bootstrapRenderedFilesDrift(target);
-  if (renderedDrift !== undefined) {
-    return createBootstrapStatus({
-      ...target,
-      detection,
-      state: "version-drifted",
-      managed: true,
-      actualVersion,
-      entrypoint,
-      versionDrift: "unknown",
-      reason: renderedDrift,
-    });
-  }
-
-  return createBootstrapStatus({
-    ...target,
-    detection,
-    state: "installed",
-    managed: true,
-    actualVersion,
-    entrypoint,
-  });
-}
-
-export async function installBootstrapAgent(
-  options: BootstrapLifecycleOptions,
-): Promise<BootstrapLifecycleResult> {
-  const dryRun = options.dryRun === true;
-  const status = await readBootstrapAgentStatus(options);
-  const result = createBootstrapLifecycleResult(options.agent, dryRun, status);
-  if (status.state === "unwritable-target") {
-    return result;
-  }
-  if (status.state === "unmanaged-conflict") {
-    result.conflicts.push({
-      path: status.conflictPath ?? status.skillPath,
-      reason: status.reason ?? "Existing bootstrap skill is unmanaged.",
-    });
-    return result;
-  }
-
-  const target = bootstrapTarget(options);
-  for (const file of renderBootstrapAgent({ agent: options.agent }).files) {
-    const absolutePath = path.join(target.targetDirectory, file.path);
-    const existing = await readOptionalTextFile(absolutePath);
-    if (existing === file.contents) {
-      result.skippedFiles.push(absolutePath);
-      continue;
-    }
-
-    result.plannedWrites.push(absolutePath);
-    if (dryRun) {
-      continue;
-    }
-
-    await writeRenderedFile(absolutePath, file.contents);
-    if (existing === undefined) {
-      result.writtenFiles.push(absolutePath);
-    } else {
-      result.replacedFiles.push(absolutePath);
-    }
-  }
-
-  await removeLegacyBootstrapSkill(target, result, dryRun);
-  result.status = dryRun ? status : await readBootstrapAgentStatus(options);
-  return result;
-}
-
-export async function uninstallBootstrapAgent(
-  options: BootstrapLifecycleOptions,
-): Promise<BootstrapLifecycleResult> {
-  const dryRun = options.dryRun === true;
-  const status = await readBootstrapAgentStatus(options);
-  const result = createBootstrapLifecycleResult(options.agent, dryRun, status);
-  if (status.state === "unwritable-target") {
-    return result;
-  }
-  if (status.state === "unmanaged-conflict") {
-    result.conflicts.push({
-      path: status.conflictPath ?? status.skillPath,
-      reason: status.reason ?? "Existing bootstrap skill is unmanaged.",
-    });
-    return result;
-  }
-  const target = bootstrapTarget(options);
-  await removeLegacyBootstrapSkill(target, result, dryRun);
-  if (status.state === "missing") {
-    return result;
-  }
-  for (const file of renderBootstrapAgent({ agent: options.agent }).files) {
-    const absolutePath = path.join(target.targetDirectory, file.path);
-    if ((await readOptionalTextFile(absolutePath)) === undefined) {
-      result.skippedFiles.push(absolutePath);
-      continue;
-    }
-
-    result.plannedRemovals.push(absolutePath);
-    if (dryRun) {
-      continue;
-    }
-
-    await rm(absolutePath, { force: true });
-    result.removedFiles.push(absolutePath);
-  }
-
-  if (!dryRun) {
-    await removeEmptyDirectory(path.join(target.skillDirectory, "references"));
-    await removeEmptyDirectory(target.skillDirectory);
-    result.status = await readBootstrapAgentStatus(options);
-  }
-  return result;
-}
-
-async function removeLegacyBootstrapSkill(
-  target: BootstrapTarget,
-  result: BootstrapLifecycleResult,
-  dryRun: boolean,
-): Promise<void> {
-  const legacyDirectory = path.join(target.skillsDirectory, legacyBootstrapSkillName);
-  const legacyContents = await readOptionalTextFile(path.join(legacyDirectory, "SKILL.md"));
-  const frontmatter = legacyContents === undefined ? undefined : frontmatterBlock(legacyContents);
-  if (
-    frontmatter === undefined ||
-    frontmatterMetadataValue(frontmatter, "okf-harness-managed") !== "true"
-  ) {
-    return;
-  }
-
-  const legacyFiles = [
-    path.join(legacyDirectory, "SKILL.md"),
-    ...bootstrapReferenceTemplatePaths.map((templatePath) =>
-      path.join(legacyDirectory, "references", templatePath),
-    ),
-  ];
-  for (const legacyFile of legacyFiles) {
-    if ((await readOptionalTextFile(legacyFile)) === undefined) {
-      continue;
-    }
-    result.plannedRemovals.push(legacyFile);
-    if (!dryRun) {
-      await rm(legacyFile, { force: true });
-      result.removedFiles.push(legacyFile);
-    }
-  }
-  if (!dryRun) {
-    await removeEmptyDirectory(path.join(legacyDirectory, "references"));
-    await removeEmptyDirectory(legacyDirectory);
-  }
-}
-
-function createInstallResult(
+function emptyInstallResult(
   adapter: AgentInstallTarget,
   dryRun: boolean,
 ): InstallAgentAdaptersResult {
@@ -593,165 +313,90 @@ function createInstallResult(
   };
 }
 
-async function planAgentAdapterWrites(
+async function runAdapterPlan(
   workspaceRoot: string,
-  adapterTarget: AgentInstallTarget,
-  context: { dryRun: boolean; force: boolean; result: InstallAgentAdaptersResult },
+  target: AgentInstallTarget,
+  ctx: { dryRun: boolean; force: boolean; result: InstallAgentAdaptersResult },
 ): Promise<void> {
-  for (const adapter of adaptersForTarget(adapterTarget)) {
-    const conflictCountBeforeAdapter = context.result.conflicts.length;
+  const adapters = target === "all" ? [...agentAdapters] : [target];
+  for (const adapter of adapters) {
+    const beforeConflicts = ctx.result.conflicts.length;
     for (const file of renderAgentAdapter({ adapter }).files) {
-      if (isRootGuidancePath(file.path)) {
-        await planRootGuidanceWrite(workspaceRoot, file, context);
+      const absPath = await safeMutationPath(workspaceRoot, file.path);
+      const existing = await readOpt(absPath);
+      if (file.path === "CLAUDE.md" || file.path === "AGENTS.md") {
+        const merged = mergeRootGuidance(existing, file.contents);
+        if (merged.conflict !== undefined) {
+          ctx.result.conflicts.push({ path: file.path, reason: merged.conflict });
+          continue;
+        }
+        ctx.result.managedBlocks.push({ path: file.path, action: merged.action });
+        if (existing === merged.contents) {
+          ctx.result.skippedFiles.push(file.path);
+          continue;
+        }
+        ctx.result.plannedFiles.push(file.path);
+        if (!ctx.dryRun) {
+          await writeRendered(absPath, merged.contents);
+          (existing === undefined ? ctx.result.writtenFiles : ctx.result.replacedFiles).push(
+            file.path,
+          );
+        }
       } else {
-        await planManagedFileWrite(workspaceRoot, file, context);
+        if (existing === file.contents) {
+          ctx.result.skippedFiles.push(file.path);
+          continue;
+        }
+        if (
+          existing !== undefined &&
+          !isManagedSkill(existing) &&
+          !(await hasManagedSibling(workspaceRoot, file.path)) &&
+          !isPlaceholder(existing) &&
+          !ctx.force
+        ) {
+          ctx.result.conflicts.push({
+            path: file.path,
+            reason:
+              "Existing file is not marked as OKF Harness managed. Re-run with --force to replace it.",
+          });
+          continue;
+        }
+        ctx.result.plannedFiles.push(file.path);
+        if (!ctx.dryRun) {
+          await writeRendered(absPath, file.contents);
+          (existing === undefined ? ctx.result.writtenFiles : ctx.result.replacedFiles).push(
+            file.path,
+          );
+        }
       }
     }
-    if (context.result.conflicts.length === conflictCountBeforeAdapter) {
-      await planOldWorkflowSkillCleanup(workspaceRoot, adapter, context);
+
+    if (ctx.result.conflicts.length === beforeConflicts) {
+      const { skillRoot } = adapterProfiles[adapter];
+      for (const oldName of oldWorkflowSkillNames) {
+        const dirRel = `${skillRoot}/${oldName}`;
+        const absDir = await safeMutationPath(workspaceRoot, dirRel);
+        if (!(await isDir(absDir))) continue;
+        const skillRel = `${dirRel}/SKILL.md`;
+        const hasSkill =
+          (await readOpt(await safeMutationPath(workspaceRoot, skillRel))) !== undefined;
+        ctx.result.removedFiles.push(hasSkill ? skillRel : dirRel);
+        if (!ctx.dryRun) {
+          const stamp = new Date()
+            .toISOString()
+            .replace(/\.\d{3}Z$/, "Z")
+            .replaceAll(":", "");
+          const backupRel = `.okfh/backups/agent-skills/${stamp}/${dirRel}`;
+          const absBackup = await safeMutationPath(workspaceRoot, backupRel);
+          await mkdir(path.dirname(absBackup), { recursive: true });
+          await cp(absDir, absBackup, { recursive: true });
+          ctx.result.backupDirectories.push(
+            path.relative(workspaceRoot, absBackup).split(path.sep).join("/"),
+          );
+          await rm(absDir, { recursive: true, force: true });
+        }
+      }
     }
-  }
-}
-
-async function planOldWorkflowSkillCleanup(
-  workspaceRoot: string,
-  adapter: AgentAdapter,
-  context: { dryRun: boolean; result: InstallAgentAdaptersResult },
-): Promise<void> {
-  const { skillRoot } = adapterProfiles[adapter];
-  for (const skillName of oldWorkflowSkillNames) {
-    const skillDirectory = `${skillRoot}/${skillName}`;
-    const skillPath = `${skillDirectory}/SKILL.md`;
-    const absoluteSkillDirectory = await resolveWorkspaceMutationPath(
-      workspaceRoot,
-      skillDirectory,
-    );
-    if (!(await directoryExists(absoluteSkillDirectory))) {
-      continue;
-    }
-
-    const absoluteSkillPath = await resolveWorkspaceMutationPath(workspaceRoot, skillPath);
-    const skillContents = await readOptionalTextFile(absoluteSkillPath);
-    context.result.removedFiles.push(skillContents === undefined ? skillDirectory : skillPath);
-    if (context.dryRun) {
-      continue;
-    }
-
-    const backupDirectory = await backupOldWorkflowSkillDirectory(workspaceRoot, skillDirectory);
-    context.result.backupDirectories.push(backupDirectory);
-    await rm(absoluteSkillDirectory, { recursive: true, force: true });
-  }
-}
-
-function renderRootGuidance(adapter: AgentAdapter): RenderedAgentFile {
-  const profile = adapterProfiles[adapter];
-
-  return {
-    path: profile.rootGuidancePath,
-    contents: `# OKF Harness workspace
-
-${managedBlockStart}
-This repository is an OKF Harness workspace.
-
-${profile.routeLabel}
-
-- \`${profile.routePrefix}okf-harness\` for setup, check, ingest, answer, and graph workflows.
-
-Rules:
-
-- \`raw/sources/\` is immutable. Never edit source files.
-- \`wiki/\` is the OKF bundle and may be edited by the agent.
-- Use \`okfh --json\` through the local shell for deterministic harness operations.
-- Desktop App and TUI sessions use the same local shell command workflow.
-- If \`okfh\` or shell access fails, run \`okfh doctor --json\` when possible and report the failed checks.
-- Run \`okfh check --workspace <workspace> --json\` after modifying wiki files.
-- Review changed files before final response after any file changes.
-${managedBlockEnd}
-`,
-  };
-}
-
-function adaptersForTarget(target: AgentInstallTarget): AgentAdapter[] {
-  return target === "all" ? [...agentAdapters] : [target];
-}
-
-function isRootGuidancePath(filePath: string): boolean {
-  return agentAdapters.some((adapter) => adapterProfiles[adapter].rootGuidancePath === filePath);
-}
-
-async function planRootGuidanceWrite(
-  workspaceRoot: string,
-  file: RenderedAgentFile,
-  context: { dryRun: boolean; result: InstallAgentAdaptersResult },
-): Promise<void> {
-  const absolutePath = await resolveWorkspaceMutationPath(workspaceRoot, file.path);
-  const existing = await readOptionalTextFile(absolutePath);
-  const nextContents = mergeRootGuidance(existing, file.contents);
-  if (nextContents.conflict !== undefined) {
-    context.result.conflicts.push({
-      path: file.path,
-      reason: nextContents.conflict,
-    });
-    return;
-  }
-
-  context.result.managedBlocks.push({ path: file.path, action: nextContents.action });
-  if (existing === nextContents.contents) {
-    context.result.skippedFiles.push(file.path);
-    return;
-  }
-
-  context.result.plannedFiles.push(file.path);
-  if (context.dryRun) {
-    return;
-  }
-
-  await writeRenderedFile(absolutePath, nextContents.contents);
-  if (existing === undefined) {
-    context.result.writtenFiles.push(file.path);
-  } else {
-    context.result.replacedFiles.push(file.path);
-  }
-}
-
-async function planManagedFileWrite(
-  workspaceRoot: string,
-  file: RenderedAgentFile,
-  context: { dryRun: boolean; force: boolean; result: InstallAgentAdaptersResult },
-): Promise<void> {
-  const absolutePath = await resolveWorkspaceMutationPath(workspaceRoot, file.path);
-  const existing = await readOptionalTextFile(absolutePath);
-
-  if (existing === file.contents) {
-    context.result.skippedFiles.push(file.path);
-    return;
-  }
-
-  if (
-    existing !== undefined &&
-    !isHarnessManagedSkill(existing) &&
-    !(await hasManagedSiblingSkill(workspaceRoot, file.path)) &&
-    !isBaseWorkspacePlaceholder(existing) &&
-    !context.force
-  ) {
-    context.result.conflicts.push({
-      path: file.path,
-      reason:
-        "Existing file is not marked as OKF Harness managed. Re-run with --force to replace it.",
-    });
-    return;
-  }
-
-  context.result.plannedFiles.push(file.path);
-  if (context.dryRun) {
-    return;
-  }
-
-  await writeRenderedFile(absolutePath, file.contents);
-  if (existing === undefined) {
-    context.result.writtenFiles.push(file.path);
-  } else {
-    context.result.replacedFiles.push(file.path);
   }
 }
 
@@ -759,15 +404,16 @@ function mergeRootGuidance(
   existing: string | undefined,
   renderedRoot: string,
 ): { contents: string; action: ManagedBlockAction; conflict?: string } {
-  const renderedBlock = extractManagedBlock(renderedRoot);
-  if (existing === undefined || isBaseWorkspacePlaceholder(existing)) {
+  const sIdx = renderedRoot.indexOf(managedBlockStart);
+  const eIdx = renderedRoot.indexOf(managedBlockEnd);
+  const block = renderedRoot.slice(sIdx, eIdx + managedBlockEnd.length);
+  if (existing === undefined || isPlaceholder(existing)) {
     return { contents: renderedRoot, action: existing === undefined ? "created" : "replaced" };
   }
-
-  const existingStart = existing.indexOf(managedBlockStart);
-  const existingEnd = existing.indexOf(managedBlockEnd);
-  if (existingStart !== -1 || existingEnd !== -1) {
-    if (existingStart === -1 || existingEnd === -1 || existingEnd <= existingStart) {
+  const exStart = existing.indexOf(managedBlockStart);
+  const exEnd = existing.indexOf(managedBlockEnd);
+  if (exStart !== -1 || exEnd !== -1) {
+    if (exStart === -1 || exEnd === -1 || exEnd <= exStart) {
       return {
         contents: existing,
         action: "unchanged",
@@ -775,443 +421,206 @@ function mergeRootGuidance(
           "Existing root guidance contains a malformed OKF Harness managed block. Fix the markers before reinstalling.",
       };
     }
+    const contents = `${existing.slice(0, exStart)}${block}${existing.slice(exEnd + managedBlockEnd.length)}`;
+    return { contents, action: contents === existing ? "unchanged" : "replaced" };
   }
-  if (existingStart !== -1 && existingEnd !== -1 && existingEnd > existingStart) {
-    const afterEnd = existingEnd + managedBlockEnd.length;
-    const contents = `${existing.slice(0, existingStart)}${renderedBlock}${existing.slice(afterEnd)}`;
+  const sep = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
+  return { contents: `${existing}${sep}${block}\n`, action: "inserted" };
+}
+
+export async function readBootstrapAgentStatus(
+  options: BootstrapAgentOptions,
+): Promise<BootstrapStatus> {
+  const target = resolveBootstrapTarget(options);
+  const detection = await detectBootstrapAgent(options);
+  const mkStatus = (
+    state: BootstrapStatusState,
+    managed: boolean,
+    extra: Partial<BootstrapStatus> = {},
+  ): BootstrapStatus => {
+    const p = bootstrapAgentProfiles[target.agent];
+    const next =
+      state === "installed"
+        ? [
+            `Use ${p.routePrefix}${skillName} from ${p.label} for OKF Harness setup and workspace maintenance.`,
+          ]
+        : state === "unmanaged-conflict"
+          ? [`Review the existing ${skillName} host skill before installing or uninstalling.`]
+          : state === "unwritable-target"
+            ? [
+                `Make the host skill target writable, then run okfh bootstrap repair --agents ${target.agent} --json.`,
+              ]
+            : [
+                `Run okfh bootstrap repair --agents ${target.agent} --json to install or repair it.`,
+              ];
     return {
-      contents,
-      action: contents === existing ? "unchanged" : "replaced",
+      agent: target.agent,
+      skillName,
+      targetDirectory: target.targetDirectory,
+      skillDirectory: target.skillDirectory,
+      skillPath: target.skillPath,
+      state,
+      expectedVersion: packageVersion,
+      managed,
+      detection,
+      next,
+      ...extra,
     };
-  }
-
-  const separator = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
-  return { contents: `${existing}${separator}${renderedBlock}\n`, action: "inserted" };
-}
-
-function extractManagedBlock(contents: string): string {
-  const start = contents.indexOf(managedBlockStart);
-  const end = contents.indexOf(managedBlockEnd);
-  if (start === -1 || end === -1 || end <= start) {
-    throw new Error("Rendered root guidance is missing the OKF Harness managed block.");
-  }
-  return contents.slice(start, end + managedBlockEnd.length);
-}
-
-async function backupOldWorkflowSkillDirectory(
-  workspaceRoot: string,
-  skillDirectory: string,
-): Promise<string> {
-  const backupRoot = path.join(
-    workspaceRoot,
-    ".okfh/backups/agent-skills",
-    backupTimestamp(new Date()),
-  );
-  const source = await resolveWorkspaceMutationPath(workspaceRoot, skillDirectory);
-  const destination = await resolveWorkspaceMutationPath(
-    workspaceRoot,
-    toPosixRelativePath(workspaceRoot, path.join(backupRoot, skillDirectory)),
-  );
-  await mkdir(path.dirname(destination), { recursive: true });
-  await cp(source, destination, { recursive: true });
-  return toPosixRelativePath(workspaceRoot, destination);
-}
-
-function backupTimestamp(date: Date): string {
-  return date
-    .toISOString()
-    .replace(/\.\d{3}Z$/, "Z")
-    .replaceAll(":", "");
-}
-
-function isHarnessManagedSkill(contents: string): boolean {
-  const frontmatter = frontmatterBlock(contents);
-  if (frontmatter === undefined) {
-    return false;
-  }
-
-  return frontmatterMetadataValue(frontmatter, "okf-harness-managed") === "true";
-}
-
-async function hasManagedSiblingSkill(workspaceRoot: string, filePath: string): Promise<boolean> {
-  const siblingSkillPath = siblingSkillPathForReference(filePath);
-  if (siblingSkillPath === undefined) {
-    return false;
-  }
-
-  const contents = await readOptionalTextFile(path.join(workspaceRoot, siblingSkillPath));
-  return contents !== undefined && isHarnessManagedSkill(contents);
-}
-
-function siblingSkillPathForReference(filePath: string): string | undefined {
-  const segments = filePath.split("/");
-  const skillsIndex = segments.indexOf("skills");
-  if (
-    skillsIndex === -1 ||
-    segments[skillsIndex + 1] === undefined ||
-    segments[skillsIndex + 2] !== "references"
-  ) {
-    return undefined;
-  }
-
-  return [...segments.slice(0, skillsIndex + 2), "SKILL.md"].join("/");
-}
-
-function frontmatterBlock(contents: string): string | undefined {
-  if (!contents.startsWith("---\n")) {
-    return undefined;
-  }
-  const end = contents.indexOf("\n---", "---\n".length);
-  return end === -1 ? undefined : contents.slice("---\n".length, end);
-}
-
-function frontmatterMetadataValue(frontmatter: string, key: string): string | undefined {
-  let inMetadata = false;
-  for (const line of frontmatter.split(/\r?\n/)) {
-    if (/^\S/.test(line)) {
-      inMetadata = line.trim() === "metadata:";
-      continue;
-    }
-    if (!inMetadata) {
-      continue;
-    }
-
-    const match = new RegExp(`^\\s{2}${escapeRegExp(key)}:\\s*(.+?)\\s*$`).exec(line);
-    if (match?.[1] !== undefined) {
-      return parseFrontmatterScalar(match[1]);
-    }
-  }
-  return undefined;
-}
-
-function parseFrontmatterScalar(value: string): string {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function toPosixRelativePath(from: string, to: string): string {
-  return path.relative(from, to).split(path.sep).join(path.posix.sep);
-}
-
-function isBaseWorkspacePlaceholder(contents: string): boolean {
-  return (
-    contents.trim() === "@AGENTS.md" ||
-    contents.includes("Placeholder. Install agent guidance with okfh init or okfh agent.")
-  );
-}
-
-async function readOptionalTextFile(filePath: string): Promise<string | undefined> {
-  try {
-    return await readFile(filePath, "utf8");
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-async function directoryExists(filePath: string): Promise<boolean> {
-  try {
-    return (await lstat(filePath)).isDirectory();
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
-}
-
-const PATH_OUTSIDE_WORKSPACE = "PATH_OUTSIDE_WORKSPACE" as const;
-
-class AgentPackWorkspacePathError extends Error {
-  readonly code = PATH_OUTSIDE_WORKSPACE;
-
-  constructor(
-    message: string,
-    readonly workspaceRoot: string,
-    readonly input: string,
-  ) {
-    super(message);
-    this.name = "AgentPackWorkspacePathError";
-  }
-}
-
-async function resolveWorkspaceMutationPath(workspaceRoot: string, input: string): Promise<string> {
-  const requestedWorkspaceRoot = path.resolve(workspaceRoot);
-  const resolvedWorkspaceRoot = await realpathExistingPrefix(
-    requestedWorkspaceRoot,
-    requestedWorkspaceRoot,
-    ".",
-  );
-  const candidate = path.isAbsolute(input)
-    ? path.resolve(input)
-    : path.resolve(resolvedWorkspaceRoot, input);
-  const resolvedCandidate = await realpathExistingPrefix(candidate, resolvedWorkspaceRoot, input);
-  const relative = path.relative(resolvedWorkspaceRoot, resolvedCandidate);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new AgentPackWorkspacePathError(
-      `Path resolves outside workspace: ${input}`,
-      resolvedWorkspaceRoot,
-      input,
-    );
-  }
-  return resolvedCandidate;
-}
-
-async function realpathExistingPrefix(
-  candidate: string,
-  workspaceRoot: string,
-  input: string,
-): Promise<string> {
-  const missingSegments: string[] = [];
-  let current = candidate;
-
-  while (true) {
-    try {
-      const existing = await realpath(current);
-      return path.join(existing, ...missingSegments.reverse());
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ELOOP") {
-        throw new AgentPackWorkspacePathError(
-          `Path resolves outside workspace: ${input}`,
-          workspaceRoot,
-          input,
-        );
-      }
-      if (!isNodeError(error) || error.code !== "ENOENT") {
-        throw error;
-      }
-      if (await isSymbolicLink(current)) {
-        throw new AgentPackWorkspacePathError(
-          `Path resolves outside workspace: ${input}`,
-          workspaceRoot,
-          input,
-        );
-      }
-
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return path.resolve(candidate);
-      }
-      missingSegments.push(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
-async function isSymbolicLink(filePath: string): Promise<boolean> {
-  try {
-    return (await lstat(filePath)).isSymbolicLink();
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function writeRenderedFile(filePath: string, contents: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  await writeFile(filePath, contents, "utf8");
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return typeof error === "object" && error !== null && "code" in error;
-}
-
-async function directoryHasEntries(filePath: string): Promise<boolean> {
-  try {
-    return (await readdir(filePath)).length > 0;
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function removeEmptyDirectory(filePath: string): Promise<void> {
-  try {
-    await rmdir(filePath);
-  } catch (error) {
-    if (
-      isNodeError(error) &&
-      (error.code === "ENOENT" || error.code === "ENOTEMPTY" || error.code === "EEXIST")
-    ) {
-      return;
-    }
-    throw error;
-  }
-}
-
-function renderSkillFiles(adapter: AgentAdapter, version: string): RenderedAgentFile[] {
-  const { skillRoot } = adapterProfiles[adapter];
-  return [
-    {
-      path: `${skillRoot}/${skillName}/SKILL.md`,
-      contents: renderSkill(version),
-    },
-    ...referenceTemplatePaths.map((templatePath) => ({
-      path: `${skillRoot}/${skillName}/references/${templatePath}`,
-      contents: readTemplate(`references/${templatePath}`),
-    })),
-  ];
-}
-
-function renderSkill(version: string): string {
-  return `---
-name: ${skillName}
-description: ${skillDescription}
-license: Apache-2.0
-compatibility: Designed for Claude Code and Codex with local shell command access. Requires the okfh CLI.
-metadata:
-  okf-harness-version: "${version}"
-  okf-harness-managed: "true"
-  okf-harness-entrypoint: "workspace"
----
-
-${readTemplate("SKILL.md")}`;
-}
-
-function renderHostSkillFiles(
-  distribution: BootstrapDistribution,
-  version: string,
-): RenderedAgentFile[] {
-  return [
-    {
-      path: `skills/${skillName}/SKILL.md`,
-      contents: renderHostSkill(distribution, version),
-    },
-    ...bootstrapReferenceTemplatePaths.map((templatePath) => ({
-      path: `skills/${skillName}/references/${templatePath}`,
-      contents: renderHostTemplate(`references/${templatePath}`, distribution, version),
-    })),
-  ];
-}
-
-function renderHostSkill(distribution: BootstrapDistribution, version: string): string {
-  const profile = bootstrapDistributionProfile(distribution);
-  const distributionMetadata =
-    distribution === "portable"
-      ? `  okf-harness-distribution: "portable"`
-      : `  okf-harness-agent: "${distribution}"`;
-  return `---
-name: ${skillName}
-description: ${profile.description}
-license: Apache-2.0
-compatibility: ${profile.compatibility}
-metadata:
-  okf-harness-version: "${version}"
-  okf-harness-managed: "true"
-  okf-harness-entrypoint: "host"
-${distributionMetadata}
----
-
-${renderHostTemplate("SKILL.md", distribution, version)}`;
-}
-
-function readTemplate(relativePath: string): string {
-  return readFileSync(new URL(`../templates/okf-harness/${relativePath}`, import.meta.url), "utf8");
-}
-
-function readHostTemplate(relativePath: string): string {
-  return readFileSync(
-    new URL(`../templates/okf-harness-bootstrap/${relativePath}`, import.meta.url),
-    "utf8",
-  );
-}
-
-function renderHostTemplate(
-  relativePath: string,
-  distribution: BootstrapDistribution,
-  version: string,
-): string {
-  const profile: BootstrapRenderProfile = bootstrapDistributionProfile(distribution);
-  return replaceTemplateVariables(readHostTemplate(relativePath), {
-    runtimeVersion: version,
-    intentAgent: profile.intentAgent,
-    inferSubjects: profile.inferSubjects,
-    agentTargetClause: profile.agentTargetClause,
-    agentsTarget: profile.agentsTarget,
-    guidanceWrite: profile.guidanceWrite,
-    workspaceInvocation: profile.workspaceInvocation,
-    freshSession: profile.freshSession,
-    repairIntent: profile.repairIntent,
-    repairAgentTargetClause: profile.repairAgentTargetClause,
-    repairInvokedGuidance: profile.repairInvokedGuidance,
-    currentGuidanceState: profile.currentGuidanceState,
-    managedGuidance: profile.managedGuidance,
-    guidanceMissingState: profile.guidanceMissingState,
-  });
-}
-
-function replaceTemplateVariables(input: string, values: Record<string, string>): string {
-  let output = input;
-  for (const [key, value] of Object.entries(values)) {
-    output = output.split(`{{${key}}}`).join(value);
-  }
-  return output;
-}
-
-function bootstrapTarget(options: BootstrapAgentOptions): BootstrapTarget {
-  const targetDirectory = resolveBootstrapTargetDirectory(
-    options.agent,
-    options.env ?? process.env,
-  );
-  const skillsDirectory = path.join(targetDirectory, "skills");
-  const skillDirectory = path.join(skillsDirectory, skillName);
-  return {
-    agent: options.agent,
-    targetDirectory,
-    skillsDirectory,
-    skillName: skillName,
-    skillDirectory,
-    skillPath: path.join(skillDirectory, "SKILL.md"),
-    expectedVersion: packageVersion.version,
   };
-}
 
-function resolveBootstrapTargetDirectory(agent: BootstrapAgent, env: NodeJS.ProcessEnv): string {
-  const profile = bootstrapAgentProfiles[agent];
-  const configured =
-    profile.targetDirectoryEnv === undefined
-      ? undefined
-      : firstNonEmpty(env[profile.targetDirectoryEnv]);
-  if (configured !== undefined) {
-    return path.resolve(configured);
+  const issue = await checkBootstrapTargetPaths(target);
+  if (issue !== undefined) {
+    return mkStatus(issue.state, false, {
+      reason: issue.reason,
+      ...(issue.state === "unmanaged-conflict"
+        ? { conflictPath: issue.path }
+        : { blockedPath: issue.path }),
+    });
   }
 
-  const userHome = firstNonEmpty(env.HOME, env.USERPROFILE) ?? homedir();
-  return path.join(path.resolve(userHome), profile.targetDirectory);
-}
-
-function resolveBootstrapStateDirectory(agent: BootstrapAgent, env: NodeJS.ProcessEnv): string {
-  const profile = bootstrapAgentProfiles[agent];
-  const configured = firstNonEmpty(env[profile.stateDirectoryEnv]);
-  if (configured !== undefined) {
-    return path.resolve(configured);
+  const contents = await readOpt(target.skillPath);
+  if (contents === undefined) {
+    try {
+      if ((await readdir(target.skillDirectory)).length > 0) {
+        return mkStatus("unmanaged-conflict", false, {
+          reason: "Host skill directory exists without a managed SKILL.md.",
+        });
+      }
+    } catch {
+      // missing directory is normal
+    }
+    return mkStatus("missing", false);
   }
 
-  const userHome = firstNonEmpty(env.HOME, env.USERPROFILE) ?? homedir();
-  return path.join(path.resolve(userHome), profile.stateDirectory);
+  const fm = extractFrontmatter(contents);
+  if (fm === undefined || fmMeta(fm, "okf-harness-managed") !== "true") {
+    return mkStatus("unmanaged-conflict", false, {
+      reason: "Existing host skill is not marked as OKF Harness managed.",
+    });
+  }
+
+  const actualVersion = fmMeta(fm, "okf-harness-version");
+  const entrypoint = fmMeta(fm, "okf-harness-entrypoint");
+  const skillAgent = fmMeta(fm, "okf-harness-agent");
+  const verExtra = {
+    ...(actualVersion === undefined ? {} : { actualVersion }),
+    ...(entrypoint === undefined ? {} : { entrypoint }),
+  };
+
+  if (entrypoint !== undefined && entrypoint !== "host") {
+    return mkStatus("unmanaged-conflict", true, {
+      ...verExtra,
+      reason: `Managed skill is marked as ${entrypoint}, not host.`,
+    });
+  }
+  if (skillAgent !== undefined && skillAgent !== options.agent) {
+    return mkStatus("unmanaged-conflict", true, {
+      ...verExtra,
+      reason: `Managed skill is marked for ${skillAgent}, not ${options.agent}.`,
+    });
+  }
+  if (actualVersion !== packageVersion || entrypoint !== "host" || skillAgent !== target.agent) {
+    const reason =
+      entrypoint !== "host"
+        ? "Managed skill is missing host entrypoint metadata."
+        : skillAgent !== target.agent
+          ? `Managed skill is missing ${bootstrapAgentProfiles[target.agent].label} agent metadata.`
+          : undefined;
+    return mkStatus("version-drifted", true, {
+      ...verExtra,
+      versionDrift: computeDrift(actualVersion, packageVersion),
+      ...(reason === undefined ? {} : { reason }),
+    });
+  }
+
+  for (const file of renderBootstrapAgent({ agent: target.agent }).files) {
+    const disk = await readOpt(path.join(target.targetDirectory, file.path));
+    if (disk === undefined || disk !== file.contents) {
+      return mkStatus("version-drifted", true, {
+        ...verExtra,
+        versionDrift: "unknown",
+        reason:
+          disk === undefined
+            ? "Managed bootstrap skill is missing generated files."
+            : "Managed bootstrap skill files differ from this package version.",
+      });
+    }
+  }
+  return mkStatus("installed", true, verExtra);
 }
 
-function firstNonEmpty(...values: Array<string | undefined>): string | undefined {
-  return values.find((value) => value !== undefined && value.trim().length > 0);
+export async function installBootstrapAgent(
+  options: BootstrapLifecycleOptions,
+): Promise<BootstrapLifecycleResult> {
+  const dryRun = options.dryRun === true;
+  const status = await readBootstrapAgentStatus(options);
+  const res = emptyLifecycle(options.agent, dryRun, status);
+  if (status.state === "unwritable-target") return res;
+  if (status.state === "unmanaged-conflict") {
+    res.conflicts.push({
+      path: status.conflictPath ?? status.skillPath,
+      reason: status.reason ?? "Existing bootstrap skill is unmanaged.",
+    });
+    return res;
+  }
+  const target = resolveBootstrapTarget(options);
+  for (const file of renderBootstrapAgent({ agent: options.agent }).files) {
+    const abs = path.join(target.targetDirectory, file.path);
+    const existing = await readOpt(abs);
+    if (existing === file.contents) {
+      res.skippedFiles.push(abs);
+      continue;
+    }
+    res.plannedWrites.push(abs);
+    if (!dryRun) {
+      await writeRendered(abs, file.contents);
+      (existing === undefined ? res.writtenFiles : res.replacedFiles).push(abs);
+    }
+  }
+  await cleanLegacyBootstrap(target.skillsDirectory, res, dryRun);
+  if (!dryRun) res.status = await readBootstrapAgentStatus(options);
+  return res;
 }
 
-function createBootstrapLifecycleResult(
+export async function uninstallBootstrapAgent(
+  options: BootstrapLifecycleOptions,
+): Promise<BootstrapLifecycleResult> {
+  const dryRun = options.dryRun === true;
+  const status = await readBootstrapAgentStatus(options);
+  const res = emptyLifecycle(options.agent, dryRun, status);
+  if (status.state === "unwritable-target") return res;
+  if (status.state === "unmanaged-conflict") {
+    res.conflicts.push({
+      path: status.conflictPath ?? status.skillPath,
+      reason: status.reason ?? "Existing bootstrap skill is unmanaged.",
+    });
+    return res;
+  }
+  const target = resolveBootstrapTarget(options);
+  await cleanLegacyBootstrap(target.skillsDirectory, res, dryRun);
+  if (status.state === "missing") return res;
+
+  for (const file of renderBootstrapAgent({ agent: options.agent }).files) {
+    const abs = path.join(target.targetDirectory, file.path);
+    if ((await readOpt(abs)) === undefined) {
+      res.skippedFiles.push(abs);
+      continue;
+    }
+    res.plannedRemovals.push(abs);
+    if (!dryRun) {
+      await rm(abs, { force: true });
+      res.removedFiles.push(abs);
+    }
+  }
+  if (!dryRun) {
+    await rmEmpty(path.join(target.skillDirectory, "references"));
+    await rmEmpty(target.skillDirectory);
+    res.status = await readBootstrapAgentStatus(options);
+  }
+  return res;
+}
+
+function emptyLifecycle(
   agent: BootstrapAgent,
   dryRun: boolean,
   status: BootstrapStatus,
@@ -1230,263 +639,298 @@ function createBootstrapLifecycleResult(
   };
 }
 
-function createBootstrapStatus(options: {
-  agent: BootstrapAgent;
-  skillName: string;
-  targetDirectory: string;
-  skillDirectory: string;
-  skillPath: string;
-  expectedVersion: string;
-  state: BootstrapStatusState;
-  managed: boolean;
-  detection: BootstrapAgentDetection;
-  actualVersion?: string | undefined;
-  entrypoint?: string | undefined;
-  versionDrift?: BootstrapVersionDrift | undefined;
-  reason?: string | undefined;
-  conflictPath?: string | undefined;
-  blockedPath?: string | undefined;
-}): BootstrapStatus {
+async function cleanLegacyBootstrap(
+  skillsDir: string,
+  res: BootstrapLifecycleResult,
+  dryRun: boolean,
+): Promise<void> {
+  const legacyDir = path.join(skillsDir, legacyBootstrapSkillName);
+  const legacySkill = await readOpt(path.join(legacyDir, "SKILL.md"));
+  if (legacySkill === undefined || !isManagedSkill(legacySkill)) return;
+  for (const f of [
+    path.join(legacyDir, "SKILL.md"),
+    ...bootstrapReferenceTemplatePaths.map((tp) => path.join(legacyDir, "references", tp)),
+  ]) {
+    if ((await readOpt(f)) === undefined) continue;
+    res.plannedRemovals.push(f);
+    if (!dryRun) {
+      await rm(f, { force: true });
+      res.removedFiles.push(f);
+    }
+  }
+  if (!dryRun) {
+    await rmEmpty(path.join(legacyDir, "references"));
+    await rmEmpty(legacyDir);
+  }
+}
+
+function resolveBootstrapTarget(options: BootstrapAgentOptions) {
+  const env = options.env ?? process.env;
+  const p = bootstrapAgentProfiles[options.agent];
+  const targetDirectory = resolveDir(env, p.targetDirectoryEnv, p.targetDirectory);
+  const skillsDirectory = path.join(targetDirectory, "skills");
+  const skillDirectory = path.join(skillsDirectory, skillName);
   return {
     agent: options.agent,
-    skillName: options.skillName,
-    targetDirectory: options.targetDirectory,
-    skillDirectory: options.skillDirectory,
-    skillPath: options.skillPath,
-    state: options.state,
-    expectedVersion: options.expectedVersion,
-    managed: options.managed,
-    detection: options.detection,
-    next: bootstrapNextSteps(options.state, options.agent),
-    ...(options.actualVersion === undefined ? {} : { actualVersion: options.actualVersion }),
-    ...(options.entrypoint === undefined ? {} : { entrypoint: options.entrypoint }),
-    ...(options.versionDrift === undefined ? {} : { versionDrift: options.versionDrift }),
-    ...(options.reason === undefined ? {} : { reason: options.reason }),
-    ...(options.conflictPath === undefined ? {} : { conflictPath: options.conflictPath }),
-    ...(options.blockedPath === undefined ? {} : { blockedPath: options.blockedPath }),
+    targetDirectory,
+    skillsDirectory,
+    skillDirectory,
+    skillPath: path.join(skillDirectory, "SKILL.md"),
   };
 }
 
-function bootstrapNextSteps(state: BootstrapStatusState, agent: BootstrapAgent): string[] {
-  const profile = bootstrapAgentProfiles[agent];
-  if (state === "installed") {
-    return [
-      `Use ${profile.routePrefix}${skillName} from ${profile.label} for OKF Harness setup and workspace maintenance.`,
-    ];
-  }
-  if (state === "unmanaged-conflict") {
-    return [`Review the existing ${skillName} host skill before installing or uninstalling.`];
-  }
-  if (state === "unwritable-target") {
-    return [
-      `Make the host skill target writable, then run okfh bootstrap repair --agents ${agent} --json.`,
-    ];
-  }
-  return [`Run okfh bootstrap repair --agents ${agent} --json to install or repair it.`];
+function resolveDir(env: NodeJS.ProcessEnv, envKey: string | undefined, sub: string): string {
+  const configured = envKey ? env[envKey]?.trim() : undefined;
+  if (configured) return path.resolve(configured);
+  const home =
+    [env.HOME, env.USERPROFILE].find((v) => v !== undefined && v.trim().length > 0) ?? homedir();
+  return path.join(path.resolve(home), sub);
 }
 
-function versionDrift(
-  actualVersion: string | undefined,
-  expectedVersion: string,
-): BootstrapVersionDrift {
-  if (actualVersion === undefined) {
-    return "unknown";
-  }
-  const comparison = compareVersionStrings(actualVersion, expectedVersion);
-  if (comparison === undefined || comparison === 0) {
-    return "unknown";
-  }
-  return comparison < 0 ? "older" : "newer";
-}
-
-function compareVersionStrings(left: string, right: string): number | undefined {
-  const leftParts = parseVersionParts(left);
-  const rightParts = parseVersionParts(right);
-  if (leftParts === undefined || rightParts === undefined) {
-    return undefined;
-  }
-
-  const length = Math.max(leftParts.length, rightParts.length);
-  for (let index = 0; index < length; index += 1) {
-    const leftPart = leftParts[index] ?? 0;
-    const rightPart = rightParts[index] ?? 0;
-    if (leftPart !== rightPart) {
-      return leftPart - rightPart;
-    }
-  }
-  return 0;
-}
-
-function parseVersionParts(version: string): number[] | undefined {
-  if (!/^\d+(?:\.\d+)*$/.test(version)) {
-    return undefined;
-  }
-  return version.split(".").map((part) => Number.parseInt(part, 10));
-}
-
-async function bootstrapPathIssue(
-  target: BootstrapTarget,
+async function checkBootstrapTargetPaths(
+  target: ReturnType<typeof resolveBootstrapTarget>,
 ): Promise<
-  | (AgentInstallConflict & { state: "unmanaged-conflict" })
-  | (AgentInstallConflict & { state: "unwritable-target" })
-  | undefined
+  { state: "unmanaged-conflict" | "unwritable-target"; path: string; reason: string } | undefined
 > {
-  for (const directory of [
+  for (const dir of [
     target.targetDirectory,
     target.skillsDirectory,
     target.skillDirectory,
     path.join(target.skillDirectory, "references"),
   ]) {
-    const entry = await lstatOptional(directory);
-    if (entry === "inaccessible") {
+    const st = await lstatKind(dir);
+    if (st === "inaccessible")
       return {
         state: "unwritable-target",
-        path: directory,
+        path: dir,
         reason: "Bootstrap target path cannot be inspected.",
       };
-    }
-    if (entry === "blocked" || (entry !== undefined && !entry.isDirectory())) {
+    if (st === "blocked" || (st !== undefined && !st.isDirectory())) {
       return {
         state: "unmanaged-conflict",
-        path: directory,
+        path: dir,
         reason: "Existing bootstrap path is not a managed skill directory.",
       };
     }
-    if (entry === undefined) {
-      const writeIssue = await missingPathWriteIssue(directory);
-      if (writeIssue !== undefined) {
-        return writeIssue;
+    if (st === undefined) {
+      let cur = path.dirname(dir);
+      while (true) {
+        const pst = await lstatKind(cur);
+        if (pst === "inaccessible")
+          return {
+            state: "unwritable-target",
+            path: cur,
+            reason: "Bootstrap target parent directory cannot be inspected.",
+          };
+        if (pst !== undefined && pst !== "blocked") {
+          if (
+            !pst.isDirectory() ||
+            !(await canAccess(cur, constants.R_OK | constants.W_OK | constants.X_OK))
+          ) {
+            return {
+              state: "unwritable-target",
+              path: cur,
+              reason: "Bootstrap target parent directory is not readable and writable.",
+            };
+          }
+          break;
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
       }
       continue;
     }
-    if (!(await canWriteDirectory(directory))) {
+    if (!(await canAccess(dir, constants.R_OK | constants.W_OK | constants.X_OK))) {
       return {
         state: "unwritable-target",
-        path: directory,
+        path: dir,
         reason: "Bootstrap target directory is not readable and writable.",
       };
     }
   }
-
   for (const file of renderBootstrapAgent({ agent: target.agent }).files) {
-    const absolutePath = path.join(target.targetDirectory, file.path);
-    const entry = await lstatOptional(absolutePath);
-    if (entry === "inaccessible") {
+    const abs = path.join(target.targetDirectory, file.path);
+    const st = await lstatKind(abs);
+    if (st === "inaccessible")
       return {
         state: "unwritable-target",
-        path: absolutePath,
+        path: abs,
         reason: "Bootstrap target file cannot be inspected.",
       };
-    }
-    if (entry === "blocked" || (entry !== undefined && !entry.isFile())) {
+    if (st === "blocked" || (st !== undefined && !st.isFile())) {
       return {
         state: "unmanaged-conflict",
-        path: absolutePath,
+        path: abs,
         reason: "Existing bootstrap path is not a regular managed file.",
       };
     }
-    if (entry !== undefined && !(await canWriteFile(absolutePath))) {
+    if (st !== undefined && !(await canAccess(abs, constants.R_OK | constants.W_OK))) {
       return {
         state: "unwritable-target",
-        path: absolutePath,
+        path: abs,
         reason: "Bootstrap target file is not readable and writable.",
       };
     }
   }
-
   return undefined;
 }
 
-async function missingPathWriteIssue(
-  filePath: string,
-): Promise<(AgentInstallConflict & { state: "unwritable-target" }) | undefined> {
-  let current = path.dirname(filePath);
+function computeDrift(actual: string | undefined, expected: string): BootstrapVersionDrift {
+  if (!actual || !/^\d+(?:\.\d+)*$/.test(actual) || !/^\d+(?:\.\d+)*$/.test(expected))
+    return "unknown";
+  const a = actual.split(".").map(Number);
+  const b = expected.split(".").map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff < 0 ? "older" : "newer";
+  }
+  return "unknown";
+}
+
+function extractFrontmatter(contents: string): string | undefined {
+  if (!contents.startsWith("---\n")) return undefined;
+  const end = contents.indexOf("\n---", 4);
+  return end === -1 ? undefined : contents.slice(4, end);
+}
+
+function fmMeta(frontmatter: string, key: string): string | undefined {
+  let inMeta = false;
+  const prefix = `  ${key}:`;
+  for (const line of frontmatter.split(/\r?\n/)) {
+    if (/^\S/.test(line)) {
+      inMeta = line.trim() === "metadata:";
+      continue;
+    }
+    if (inMeta && line.startsWith(prefix)) {
+      const raw = line.slice(prefix.length).trim();
+      return (raw.startsWith('"') && raw.endsWith('"')) ||
+        (raw.startsWith("'") && raw.endsWith("'"))
+        ? raw.slice(1, -1)
+        : raw;
+    }
+  }
+  return undefined;
+}
+
+const isManagedSkill = (s: string): boolean => {
+  const fm = extractFrontmatter(s);
+  return fm !== undefined && fmMeta(fm, "okf-harness-managed") === "true";
+};
+
+async function hasManagedSibling(workspaceRoot: string, filePath: string): Promise<boolean> {
+  const segs = filePath.split("/");
+  const idx = segs.indexOf("skills");
+  if (idx === -1 || segs[idx + 1] === undefined || segs[idx + 2] !== "references") return false;
+  const sib = await readOpt(path.join(workspaceRoot, ...segs.slice(0, idx + 2), "SKILL.md"));
+  return sib !== undefined && isManagedSkill(sib);
+}
+
+const isPlaceholder = (s: string): boolean =>
+  s.trim() === "@AGENTS.md" ||
+  s.includes("Placeholder. Install agent guidance with okfh init or okfh agent.");
+
+async function safeMutationPath(workspaceRoot: string, input: string): Promise<string> {
+  const reqRoot = path.resolve(workspaceRoot);
+  const resolvedRoot = await realpathPrefix(reqRoot, reqRoot, ".");
+  const candidate = path.isAbsolute(input)
+    ? path.resolve(input)
+    : path.resolve(resolvedRoot, input);
+  const resolved = await realpathPrefix(candidate, resolvedRoot, input);
+  const rel = path.relative(resolvedRoot, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw Object.assign(new Error(`Path resolves outside workspace: ${input}`), {
+      code: "PATH_OUTSIDE_WORKSPACE" as const,
+      workspaceRoot: resolvedRoot,
+      input,
+    });
+  }
+  return resolved;
+}
+
+async function realpathPrefix(
+  candidate: string,
+  workspaceRoot: string,
+  input: string,
+): Promise<string> {
+  const tail: string[] = [];
+  let cur = candidate;
+  const fail = () =>
+    Object.assign(new Error(`Path resolves outside workspace: ${input}`), {
+      code: "PATH_OUTSIDE_WORKSPACE" as const,
+      workspaceRoot,
+      input,
+    });
   while (true) {
-    const entry = await lstatOptional(current);
-    if (entry === "inaccessible") {
-      return {
-        state: "unwritable-target",
-        path: current,
-        reason: "Bootstrap target parent directory cannot be inspected.",
-      };
-    }
-    if (entry !== undefined && entry !== "blocked") {
-      if (!entry.isDirectory()) {
-        return {
-          state: "unwritable-target",
-          path: current,
-          reason: "Bootstrap target parent path is not a directory.",
-        };
+    try {
+      return path.join(await realpath(cur), ...tail.reverse());
+    } catch (error) {
+      const code = nodeErrorCode(error);
+      if (code === "ELOOP") throw fail();
+      if (code !== "ENOENT") throw error;
+      try {
+        if ((await lstat(cur)).isSymbolicLink()) throw fail();
+      } catch (e) {
+        if (nodeErrorCode(e) !== "ENOENT") throw e;
       }
-      if (!(await canWriteDirectory(current))) {
-        return {
-          state: "unwritable-target",
-          path: current,
-          reason: "Bootstrap target parent directory is not readable and writable.",
-        };
-      }
-      return undefined;
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(candidate);
+      tail.push(path.basename(cur));
+      cur = parent;
     }
-
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return undefined;
-    }
-    current = parent;
   }
 }
 
-async function canWriteDirectory(filePath: string): Promise<boolean> {
+async function readOpt(p: string): Promise<string | undefined> {
   try {
-    await access(filePath, constants.R_OK | constants.W_OK | constants.X_OK);
+    return await readFile(p, "utf8");
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function isDir(p: string): Promise<boolean> {
+  try {
+    return (await lstat(p)).isDirectory();
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function lstatKind(p: string) {
+  try {
+    return await lstat(p);
+  } catch (error) {
+    const code = nodeErrorCode(error);
+    if (code === "ENOENT") return undefined;
+    if (code === "ENOTDIR") return "blocked" as const;
+    if (code === "EACCES" || code === "EPERM") return "inaccessible" as const;
+    throw error;
+  }
+}
+
+async function canAccess(p: string, mode: number): Promise<boolean> {
+  try {
+    await access(p, mode);
     return true;
   } catch (error) {
-    if (isNodeError(error)) {
-      return false;
-    }
+    if (nodeErrorCode(error) !== undefined) return false;
     throw error;
   }
 }
 
-async function canWriteFile(filePath: string): Promise<boolean> {
+async function writeRendered(p: string, contents: string): Promise<void> {
+  await mkdir(path.dirname(p), { recursive: true });
+  await writeFile(p, contents, "utf8");
+}
+
+async function rmEmpty(p: string): Promise<void> {
   try {
-    await access(filePath, constants.R_OK | constants.W_OK);
-    return true;
+    await rmdir(p);
   } catch (error) {
-    if (isNodeError(error)) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function bootstrapRenderedFilesDrift(target: BootstrapTarget): Promise<string | undefined> {
-  for (const file of renderBootstrapAgent({ agent: target.agent }).files) {
-    const absolutePath = path.join(target.targetDirectory, file.path);
-    const contents = await readOptionalTextFile(absolutePath);
-    if (contents === undefined) {
-      return "Managed bootstrap skill is missing generated files.";
-    }
-    if (contents !== file.contents) {
-      return "Managed bootstrap skill files differ from this package version.";
-    }
-  }
-  return undefined;
-}
-
-async function lstatOptional(filePath: string) {
-  try {
-    return await lstat(filePath);
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") {
-      return undefined;
-    }
-    if (isNodeError(error) && error.code === "ENOTDIR") {
-      return "blocked";
-    }
-    if (isNodeError(error) && (error.code === "EACCES" || error.code === "EPERM")) {
-      return "inaccessible";
-    }
-    throw error;
+    const code = nodeErrorCode(error);
+    if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
   }
 }
