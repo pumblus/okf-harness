@@ -19,52 +19,29 @@ import { scanConcepts } from "../src/okf.js";
 
 const mockedScanConcepts = vi.mocked(scanConcepts);
 
-/**
- * One snapshot per invocation: every read-side entry point must scan the wiki
- * tree exactly once. A regression that rescans inside a loop (or reads through
- * a root-based entry from a snapshot-based caller) turns this red.
- */
 describe("one workspace snapshot per entry point", () => {
   beforeEach(() => {
     mockedScanConcepts.mockClear();
   });
-
   afterEach(() => {
     expect(mockedScanConcepts).toHaveBeenCalledTimes(1);
   });
 
-  it("readWorkspaceDocument scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await readWorkspaceDocument({ workspaceRoot, target: "topics/llm-wiki" });
-  });
-
-  it("searchWorkspace scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await searchWorkspace({ workspaceRoot, query: "LLM Wiki" });
-  });
-
-  it("buildWorkspaceGraphData scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await buildWorkspaceGraphData({ workspaceRoot });
-  });
-
-  it("planEvidenceBrief scans once across pipeline, graph, search, and reads", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await planEvidenceBrief({ workspaceRoot, question: "LLM Wiki" });
-  });
-
-  it("checkWorkspace scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await checkWorkspace(workspaceRoot);
-  });
-
-  it("readWorkspaceStatus scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await readWorkspaceStatus(workspaceRoot);
-  });
-
-  it("lintWorkspace scans once", async () => {
-    const workspaceRoot = await copyValidWorkspace();
-    await lintWorkspace(workspaceRoot);
+  it.each([
+    [
+      "readWorkspaceDocument",
+      (ws: string) => readWorkspaceDocument({ workspaceRoot: ws, target: "topics/llm-wiki" }),
+    ],
+    ["searchWorkspace", (ws: string) => searchWorkspace({ workspaceRoot: ws, query: "LLM Wiki" })],
+    ["buildWorkspaceGraphData", (ws: string) => buildWorkspaceGraphData({ workspaceRoot: ws })],
+    [
+      "planEvidenceBrief",
+      (ws: string) => planEvidenceBrief({ workspaceRoot: ws, question: "LLM Wiki" }),
+    ],
+    ["checkWorkspace", (ws: string) => checkWorkspace(ws)],
+    ["readWorkspaceStatus", (ws: string) => readWorkspaceStatus(ws)],
+    ["lintWorkspace", (ws: string) => lintWorkspace(ws)],
+  ] as const)("%s scans once", async (_name, run) => {
+    await run(await copyValidWorkspace());
   });
 });

@@ -1,4 +1,4 @@
-import { cp, mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { onTestFinished } from "vitest";
@@ -11,8 +11,20 @@ export async function makeTempDir(prefix: string): Promise<string> {
   return root;
 }
 
-export async function copyValidWorkspace(): Promise<string> {
-  const workspaceRoot = await makeTempDir("okfh-core-");
+export async function copyValidWorkspace(dirName?: string): Promise<string> {
+  const root = await makeTempDir("okfh-core-");
+  const workspaceRoot = dirName ? path.join(root, dirName) : root;
   await cp(validWorkspaceFixture, workspaceRoot, { recursive: true });
   return workspaceRoot;
+}
+
+export async function writeWsFile(
+  workspaceRoot: string,
+  relPath: string,
+  contents: string | Buffer,
+): Promise<string> {
+  const fullPath = path.join(workspaceRoot, relPath);
+  await mkdir(path.dirname(fullPath), { recursive: true });
+  await writeFile(fullPath, contents);
+  return fullPath;
 }

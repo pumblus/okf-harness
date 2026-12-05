@@ -245,11 +245,15 @@ async function lintRegisteredSources(
   const nested = await Promise.all(
     entries.map(async (entry): Promise<LintIssue[]> => {
       let abs: string;
+      let lexicalAbs: string;
       try {
-        abs = (await okf.safeResolveWorkspacePath(workspaceRoot, entry.path)).absolutePath;
+        const res = await okf.safeResolveWorkspacePath(workspaceRoot, entry.path);
+        abs = res.absolutePath;
+        lexicalAbs = path.join(res.workspaceRoot, entry.path);
       } catch {
         return [readFailed(entry.path)];
       }
+      if (abs !== lexicalAbs) return [readFailed(entry.path)];
       let st: import("node:fs").BigIntStats;
       try {
         st = await lstat(abs, { bigint: true });

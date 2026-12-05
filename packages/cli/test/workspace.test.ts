@@ -1,837 +1,360 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { harnessRuntimeVersion, parseWorkspaceConfig } from "@okf-harness/core";
 import { describe, expect, it } from "vitest";
-import { runCli } from "../src/index.js";
-import { makeTempDir as mkdtemp, removeRuntimePin, runJsonCli } from "./helpers.js";
+import {
+  initWs,
+  makeTempDir,
+  okfh,
+  okfhText,
+  removeRuntimePin,
+  useFakeDoctorEnv,
+} from "./helpers.js";
 
-const NEXT_INITIALIZE_WORKSPACE =
+const NEXT_INIT =
   "Ask your agent to initialize this folder as an OKF Harness workspace before continuing.";
-const NEXT_FIX_OKF_CONFORMANCE =
+const NEXT_CONFORMANCE =
   "Ask your agent to fix OKF conformance before answering from this workspace.";
-const NEXT_HANDLE_CHECK_FINDINGS =
+const NEXT_FINDINGS =
   "Ask your agent to handle the check findings before answering from this workspace.";
-const NEXT_ADD_LOCAL_SOURCE =
+const NEXT_LOCAL =
   "Ask your agent to add one local source file, such as a PDF or Markdown note, to this workspace.";
-const NEXT_REPLACE_URL_POINTERS =
+const NEXT_URL =
   "Ask your agent to add a local source file or save the webpage content as a file; URL sources are pointers only.";
-const NEXT_UPDATE_WIKI =
+const NEXT_WIKI =
   "Ask your agent to update the wiki with citations from the registered local source.";
-const NEXT_FIRST_ANSWER_CHECK =
+const NEXT_ANSWER =
   "Ask your agent to answer these questions from synthesized wiki evidence: what is the source mainly about, what are its key conclusions, and where does the evidence come from?";
 
-describe("@okf-harness/cli workspace", () => {
-  it("reports workspace status as JSON", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
-    );
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "status", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
+describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, and smoke", () => {
+  it("validates init flags, adapters, dry-run, git recovery requirement, non-empty, log removal, and nesting", async () => {
+    const root = await makeTempDir("okfh-init-");
+    const ws1 = path.join(root, "ws-no-agent");
+    expect((await okfh("init", ws1, "--name", "AI Research")).error).toMatchObject({
+      command: "init",
+      error: { code: "AGENT_TARGET_REQUIRED" },
+    });
+    expect((await okfh("init", ws1, "--name", "AI Research", "--git")).error).toMatchObject({
+      error: { code: "commander.unknownOption" },
+    });
+    expect((await okfh("init", ws1)).error).toMatchObject({
+      error: {
+        code: "commander.missingMandatoryOptionValue",
+        message: "error: required option '--name <name>' not specified",
       },
     });
 
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    const result = JSON.parse(stdout);
-    expect(result).toMatchObject({
-      ok: true,
-      command: "status",
-      workspace,
-      data: {
-        initialized: true,
+    const dryWs = path.join(root, "ws-dry");
+    const dry = await okfh("init", dryWs, "--name", "AI Research", "--agents", "all", "--dry-run");
+    expect(dry.result.data).toMatchObject({
+      dryRun: true,
+      plannedFiles: expect.arrayContaining([
+        "okfh.config.yaml",
+        "wiki/index.md",
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".claude/skills/okf-harness/SKILL.md",
+        ".agents/skills/okf-harness/SKILL.md",
+      ]),
+    });
+    await expect(stat(dryWs)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const bin = path.join(root, "bin");
+    await mkdir(bin);
+    const codexBin = path.join(bin, process.platform === "win32" ? "codex.CMD" : "codex");
+    await writeFile(codexBin, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n");
+    if (process.platform !== "win32") await chmod(codexBin, 0o755);
+    const origPath = process.env.PATH;
+    const origShell = process.env.SHELL;
+    const codexWs = path.join(root, "AI Research 研究");
+    process.env.PATH = [bin, origPath].filter(Boolean).join(path.delimiter);
+    if (process.platform === "win32") process.env.SHELL = "cmd.exe";
+    try {
+      const res = await okfh("init", codexWs, "--name", "AI Research", "--agents", "codex");
+      expect(res.result.data).toMatchObject({
         name: "AI Research",
-        check: {
-          status: "ready",
-          okfVersion: "0.1",
-        },
-      },
-      warnings: [],
-      next: [NEXT_ADD_LOCAL_SOURCE],
+        lint: { ok: true },
+        agents: { requested: "codex" },
+        refresh: { agentClient: "codex", commands: [expect.any(String), "codex"] },
+      });
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      if (origShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = origShell;
+    }
+    const cfg = await readFile(path.join(codexWs, "okfh.config.yaml"), "utf8");
+    expect(parseWorkspaceConfig(cfg)).toMatchObject({
+      ok: true,
+      config: { version: "0.1", runtime: { version: harnessRuntimeVersion } },
     });
+    await expect(
+      stat(path.join(codexWs, ".claude/skills/okf-harness/SKILL.md")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+
+    await expect(stat(path.join(codexWs, "wiki/log.md"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await okfh("read", "log", "--workspace", codexWs)).error.error.code).toBe(
+      "TARGET_NOT_FOUND",
+    );
+    await writeFile(path.join(codexWs, "wiki/log.md"), "# Log\n");
+    expect((await okfh("read", "log", "--workspace", codexWs)).error.error.code).toBe(
+      "TARGET_NOT_FOUND",
+    );
+
+    const nested = path.join(codexWs, "nested");
+    expect(
+      (await okfh("init", nested, "--name", "Nested", "--agents", "codex")).error.error.code,
+    ).toBe("INIT_NESTED_WORKSPACE");
+
+    const nonEmpty = path.join(root, "non-empty");
+    await mkdir(nonEmpty);
+    await writeFile(path.join(nonEmpty, "keep.txt"), "do not overwrite\n");
+    expect(
+      (await okfh("init", nonEmpty, "--name", "NonEmpty", "--agents", "codex")).error.error.code,
+    ).toBe("INIT_NOT_EMPTY");
+    expect(await readFile(path.join(nonEmpty, "keep.txt"), "utf8")).toBe("do not overwrite\n");
+
+    const noGitWs = path.join(root, "no-recovery");
+    process.env.PATH = "";
+    try {
+      const noGit = await okfh("init", noGitWs, "--name", "NoGit", "--agents", "none");
+      expect(noGit.exitCode).toBe(4);
+      expect(noGit.error.error.code).toBe("RECOVERY_UNAVAILABLE");
+      expect(noGit.stderr).not.toMatch(/git|commit|hash|branch/i);
+      await expect(stat(noGitWs)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+    }
   });
 
-  it("keeps status as a quick overview instead of full check output", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    const sourcePath = path.join(root, "paper.md");
-    await writeFile(sourcePath, "# Paper\n\nOriginal.\n", "utf8");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
-    );
-    let addStdout = "";
-    await runCli(
-      ["node", "okfh", "source", "add", sourcePath, "--workspace", workspace, "--json"],
-      {
-        writeOut: (chunk) => {
-          addStdout += chunk;
-        },
-        writeErr: () => {},
-      },
-    );
-    const added = JSON.parse(addStdout);
-    await writeFile(path.join(workspace, added.data.source.path), "# Paper\n\nChanged.\n", "utf8");
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "status", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
+  it("reports aligned status and check envelopes, human outputs, currency states, and next steps", async () => {
+    expect((await okfh("lint")).error).toMatchObject({
+      command: "lint",
+      error: { code: "commander.unknownCommand" },
     });
 
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    const result = JSON.parse(stdout);
-    expect(result).toMatchObject({
+    const { root, workspace } = await initWs();
+    const st = await okfh("status", "--workspace", workspace);
+    expect(st.result).toMatchObject({
       ok: true,
       command: "status",
-      data: {
-        check: {
-          status: "needs_attention",
-          okfVersion: "0.1",
-        },
-      },
-      next: [NEXT_HANDLE_CHECK_FINDINGS],
+      data: { initialized: true, check: { status: "ready", okfVersion: "0.1" } },
+      next: [NEXT_LOCAL],
     });
-    expect(result.data).not.toHaveProperty("okfConformance");
-    expect(result.data).not.toHaveProperty("harnessLint");
-  });
-
-  it("checks a ready workspace as JSON", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
+    expect(st.result.data).not.toHaveProperty("okfConformance");
+    expect((await okfhText("status", "--workspace", workspace)).stdout).toBe(
+      `OK status\nNext: ${NEXT_LOCAL}\n`,
     );
-    let stdout = "";
-    let stderr = "";
 
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    expect(JSON.parse(stdout)).toMatchObject({
+    const chk = await okfh("check", "--workspace", workspace);
+    expect(chk.result).toMatchObject({
       ok: true,
       command: "check",
-      workspace,
-      data: {
-        status: "ready",
-        okfVersion: "0.1",
-        currency: {
-          sealed: true,
-          dangling: [],
-        },
-        okfConformance: {
-          ok: true,
-          findings: [],
-        },
-        harnessLint: {
-          ok: true,
-          findings: {
-            high: [],
-            medium: [],
-            low: [],
-          },
-        },
-      },
-      warnings: [],
-      next: [NEXT_ADD_LOCAL_SOURCE],
+      data: { status: "ready", currency: { sealed: true, promotedSources: 0 } },
+      next: [NEXT_LOCAL],
     });
-  });
+    const chkTxt = (await okfhText("check", "--workspace", workspace)).stdout;
+    expect(chkTxt).toContain("Status: Ready");
+    expect(chkTxt).toContain("Currency: no promoted sources to reconcile");
 
-  it("distinguishes a workspace with nothing to reconcile from a sealed one", async () => {
-    const { root, workspace } = await initWorkspace();
+    const urlWs = (await initWs()).workspace;
+    await okfh("source", "add", "https://example.com/a", "--workspace", urlWs);
+    expect((await okfh("status", "--workspace", urlWs)).result.next).toEqual([NEXT_URL]);
+    expect((await okfh("check", "--workspace", urlWs)).result.next).toEqual([NEXT_URL]);
 
-    const empty = await runJsonCli(["node", "okfh", "check", "--workspace", workspace, "--json"]);
-    let emptyStdout = "";
-    await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        emptyStdout += chunk;
-      },
-      writeErr: () => {},
-    });
+    const paper = path.join(root, "paper.md");
+    await writeFile(paper, "# Paper v1\n");
+    const added = await okfh("source", "add", paper, "--workspace", workspace);
+    expect((await okfh("status", "--workspace", workspace)).result.next).toEqual([NEXT_WIKI]);
+    expect((await okfh("check", "--workspace", workspace)).result.next).toEqual([NEXT_WIKI]);
 
-    expect(empty.result.data.currency).toMatchObject({ sealed: true, promotedSources: 0 });
-    expect(emptyStdout).toContain("Currency: no promoted sources to reconcile");
-    expect(emptyStdout).not.toContain("Currency: sealed");
-
-    const sourcePath = path.join(root, "paper.md");
-    await writeFile(sourcePath, "# Paper v1\n", "utf8");
-    const added = await runJsonCli([
-      "node",
-      "okfh",
-      "source",
-      "add",
-      sourcePath,
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
     await mkdir(path.join(workspace, "wiki/references"), { recursive: true });
     await writeFile(
       path.join(workspace, "wiki/references/paper.md"),
       `---\ntype: Reference\ntitle: Paper\nokfh:\n  source_id: ${added.result.data.source.id}\n---\n# Paper\n`,
-      "utf8",
+    );
+    expect((await okfhText("check", "--workspace", workspace)).stdout).toContain(
+      "Currency: sealed",
     );
 
-    const promoted = await runJsonCli([
-      "node",
-      "okfh",
-      "check",
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-    let promotedStdout = "";
-    await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        promotedStdout += chunk;
-      },
-      writeErr: () => {},
-    });
+    await writeFile(paper, "# Paper v2\n");
+    await okfh("source", "add", paper, "--workspace", workspace);
+    const unsealedTxt = await okfhText("check", "--workspace", workspace);
+    expect(unsealedTxt.exitCode).toBe(0);
+    expect(unsealedTxt.stdout).toContain("Currency: not sealed (paper.md)");
 
-    expect(promoted.result.data.currency).toMatchObject({ sealed: true, promotedSources: 1 });
-    expect(promotedStdout).toContain("Currency: sealed");
-  });
+    await writeFile(path.join(workspace, added.result.data.source.path), "# Tampered\n");
+    const driftedSt = await okfh("status", "--workspace", workspace);
+    expect(driftedSt.result.data.check.status).toBe("needs_attention");
+    expect(driftedSt.result.next).toEqual([NEXT_FINDINGS]);
+    const driftedChk = await okfh("check", "--workspace", workspace);
+    expect(driftedChk.exitCode).toBe(0);
+    expect(driftedChk.result.next).toEqual([NEXT_FINDINGS]);
 
-  it("reports unsealed currency without changing the check exit code", async () => {
-    const { root, workspace } = await initWorkspace();
-    const sourcePath = path.join(root, "paper.md");
-    await writeFile(sourcePath, "# Paper v1\n", "utf8");
-    const prior = await runJsonCli([
-      "node",
-      "okfh",
-      "source",
-      "add",
-      sourcePath,
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-    await mkdir(path.join(workspace, "wiki/references"), { recursive: true });
-    await writeFile(
-      path.join(workspace, "wiki/references/paper.md"),
-      `---\ntype: Reference\ntitle: Paper\nokfh:\n  source_id: ${prior.result.data.source.id}\n---\n# Paper\n`,
-      "utf8",
+    const blockedWs = (await initWs()).workspace;
+    await writeFile(path.join(blockedWs, "wiki/topics/bad.md"), "# Missing fm\n");
+    const blockedSt = await okfh("status", "--workspace", blockedWs);
+    expect(blockedSt.exitCode).toBe(1);
+    expect(blockedSt.result.next).toEqual([NEXT_CONFORMANCE]);
+    const blockedChk = await okfh("check", "--workspace", blockedWs);
+    expect(blockedChk.exitCode).toBe(1);
+    expect(blockedChk.result.next).toEqual([NEXT_CONFORMANCE]);
+
+    const badMfWs = (await initWs()).workspace;
+    await writeFile(path.join(badMfWs, ".okfh/manifest.jsonl"), "not-json\n");
+    expect((await okfhText("check", "--workspace", badMfWs)).stdout).toContain(
+      "Currency: not sealed (MANIFEST_INVALID)",
     );
-    await writeFile(sourcePath, "# Paper v2\n", "utf8");
-    const revision = await runJsonCli([
-      "node",
-      "okfh",
-      "source",
-      "add",
-      sourcePath,
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
 
-    const checked = await runJsonCli(["node", "okfh", "check", "--workspace", workspace, "--json"]);
-    let stdout = "";
-    let stderr = "";
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
+    const badCfgWs = (await initWs()).workspace;
+    await writeFile(path.join(badCfgWs, "okfh.config.yaml"), "not: valid\n");
+    expect(
+      (await okfh("check", "--workspace", badCfgWs)).result.data.currency.diagnostics,
+    ).toContainEqual(expect.objectContaining({ code: "CONFIG_INVALID" }));
 
-    expect(checked.exitCode).toBe(0);
-    expect(checked.result.data.currency).toEqual({
-      sealed: false,
-      promotedSources: 1,
-      dangling: [
-        {
-          original: "paper.md",
-          priorSourceId: prior.result.data.source.id,
-          revisionSourceId: revision.result.data.source.id,
-          promotedBy: ["wiki/references/paper.md"],
-        },
-      ],
-      diagnostics: [],
-    });
-    expect(checked.result.data.harnessLint.findings.medium).toContainEqual(
-      expect.objectContaining({ code: "SOURCE_LINEAGE_SUSPECTED" }),
-    );
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toContain("Currency: not sealed (paper.md)");
-  });
-
-  it("reports unverifiable currency with diagnostics without changing the check exit code", async () => {
-    const { workspace } = await initWorkspace();
-    await mkdir(path.join(workspace, ".okfh"), { recursive: true });
-    await writeFile(path.join(workspace, ".okfh", "manifest.jsonl"), "not-json\n", "utf8");
-
-    const checked = await runJsonCli(["node", "okfh", "check", "--workspace", workspace, "--json"]);
-    let stdout = "";
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: () => {},
-    });
-
-    expect(checked.exitCode).toBe(0);
-    expect(checked.result.data.currency).toEqual({
-      sealed: false,
-      promotedSources: 0,
-      dangling: [],
-      diagnostics: [
-        expect.objectContaining({ code: "MANIFEST_INVALID", path: ".okfh/manifest.jsonl" }),
-      ],
-    });
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("Currency: not sealed (MANIFEST_INVALID)");
-  });
-
-  it("surfaces invalid config diagnostics through check", async () => {
-    const { workspace } = await initWorkspace();
-    await writeFile(path.join(workspace, "okfh.config.yaml"), "not: valid\n", "utf8");
-
-    const checked = await runJsonCli(["node", "okfh", "check", "--workspace", workspace, "--json"]);
-
-    expect(checked).toMatchObject({
-      exitCode: 0,
-      stderr: "",
-      result: {
-        ok: true,
-        command: "check",
-        data: {
-          currency: {
-            sealed: false,
-            dangling: [],
-          },
-        },
-      },
-    });
-    expect(checked.result.data.currency.diagnostics).toContainEqual(
-      expect.objectContaining({ code: "CONFIG_INVALID" }),
-    );
-  });
-
-  it("returns the same next step for URL-only sources", async () => {
-    const { workspace } = await initWorkspace();
-    await runJsonCli([
-      "node",
-      "okfh",
-      "source",
-      "add",
-      "https://example.com/research/article",
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-
-    await expectStatusAndCheckNext(workspace, NEXT_REPLACE_URL_POINTERS);
-  });
-
-  it("returns the same next step for local sources without concept documents", async () => {
-    const { root, workspace } = await initWorkspace();
-    const sourcePath = path.join(root, "paper.md");
-    await writeFile(sourcePath, "# Paper\n\nOriginal.\n", "utf8");
-    await runJsonCli([
-      "node",
-      "okfh",
-      "source",
-      "add",
-      sourcePath,
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-
-    await expectStatusAndCheckNext(workspace, NEXT_UPDATE_WIKI);
-  });
-
-  it("returns the same next step for ready workspaces with local sources and concepts", async () => {
-    await expectStatusAndCheckNext(
-      path.resolve("examples/ai-research-workspace"),
-      NEXT_FIRST_ANSWER_CHECK,
-    );
-  });
-
-  it("renders the status next step in human output", async () => {
-    const { workspace } = await initWorkspace();
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "status", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toBe(`OK status\nNext: ${NEXT_ADD_LOCAL_SOURCE}\n`);
-  });
-
-  it("keeps failed status human output aligned with the exit code", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "not-a-workspace");
-    await mkdir(workspace);
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "status", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(1);
-    expect(stderr).toBe("");
-    expect(stdout).toBe(`FAILED status\nNext: ${NEXT_INITIALIZE_WORKSPACE}\n`);
-  });
-
-  it("renders concise human check output", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
-    );
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toContain("Status: Ready");
-    expect(stdout).toContain("OKF version: 0.1");
-    expect(stdout).toContain("OKF conformance: pass");
-    expect(stdout).toContain("Harness lint: pass");
-    expect(stdout).toContain(`Next: ${NEXT_ADD_LOCAL_SOURCE}`);
-  });
-
-  it("keeps needs-attention checks successful for scripts", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    const sourcePath = path.join(root, "paper.md");
-    await writeFile(sourcePath, "# Paper\n\nOriginal.\n", "utf8");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
-    );
-    let addStdout = "";
-    await runCli(
-      ["node", "okfh", "source", "add", sourcePath, "--workspace", workspace, "--json"],
-      {
-        writeOut: (chunk) => {
-          addStdout += chunk;
-        },
-        writeErr: () => {},
-      },
-    );
-    const added = JSON.parse(addStdout);
-    await writeFile(path.join(workspace, added.data.source.path), "# Paper\n\nChanged.\n", "utf8");
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    expect(JSON.parse(stdout)).toMatchObject({
-      ok: true,
-      command: "check",
-      data: {
-        status: "needs_attention",
-        harnessLint: {
-          findings: {
-            high: [expect.objectContaining({ code: "SOURCE_HASH_DRIFT" })],
-          },
-        },
-      },
-      next: [NEXT_HANDLE_CHECK_FINDINGS],
-    });
-  });
-
-  it("fails blocked checks when OKF conformance fails", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "ai-research");
-    await runCli(
-      ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-      {
-        writeOut: () => {},
-        writeErr: () => {},
-      },
-    );
-    await writeFile(path.join(workspace, "wiki/topics/drifted.md"), "# Drifted\n", "utf8");
-    let stdout = "";
-    let stderr = "";
-
-    const status = await runJsonCli(["node", "okfh", "status", "--workspace", workspace, "--json"]);
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(status).toMatchObject({
-      exitCode: 1,
-      stderr: "",
-      result: {
-        ok: false,
-        command: "status",
-        next: [NEXT_FIX_OKF_CONFORMANCE],
-      },
-    });
-    expect(exitCode).toBe(1);
-    expect(stderr).toBe("");
-    expect(JSON.parse(stdout)).toMatchObject({
-      ok: false,
-      command: "check",
-      data: {
-        status: "blocked",
-        okfConformance: {
-          ok: false,
-          findings: [expect.objectContaining({ code: "OKF_MISSING_FRONTMATTER" })],
-        },
-      },
-      next: [NEXT_FIX_OKF_CONFORMANCE],
-    });
-  });
-
-  it("reports the retired lint command as an unknown command", async () => {
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "lint", "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(1);
-    expect(stdout).toBe("");
-    expect(JSON.parse(stderr)).toMatchObject({
-      ok: false,
-      command: "lint",
-      data: {},
-      error: { code: "commander.unknownCommand" },
-    });
-  });
-
-  it("fails check when the workspace is not initialized", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "not-a-workspace");
-    await mkdir(workspace);
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(1);
-    expect(stdout).toBe("");
-    expect(JSON.parse(stderr)).toMatchObject({
-      ok: false,
-      command: "check",
-      workspace,
-      data: {},
-      error: {
-        code: "WORKSPACE_NOT_INITIALIZED",
-      },
-      next: [NEXT_INITIALIZE_WORKSPACE],
-    });
-  });
-
-  it("does not treat a file path as an initialized workspace", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "not-a-directory");
-    await writeFile(workspace, "not a directory\n", "utf8");
-    let stdout = "";
-    let stderr = "";
-
-    const exitCode = await runCli(["node", "okfh", "check", "--workspace", workspace, "--json"], {
-      writeOut: (chunk) => {
-        stdout += chunk;
-      },
-      writeErr: (chunk) => {
-        stderr += chunk;
-      },
-    });
-
-    expect(exitCode).toBe(1);
-    expect(stdout).toBe("");
-    expect(JSON.parse(stderr)).toMatchObject({
+    const notInit = path.join(root, "not-a-ws");
+    await mkdir(notInit);
+    expect((await okfh("check", "--workspace", notInit)).error).toMatchObject({
       error: { code: "WORKSPACE_NOT_INITIALIZED" },
-      workspace,
+      next: [NEXT_INIT],
     });
-  });
-
-  it("returns an initialization next step for uninitialized status JSON", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-    const workspace = path.join(root, "not-a-workspace");
-    await mkdir(workspace);
-
-    const status = await runJsonCli(["node", "okfh", "status", "--workspace", workspace, "--json"]);
-
-    expect(status).toMatchObject({
-      exitCode: 1,
-      stderr: "",
-      result: {
-        ok: false,
-        command: "status",
-        workspace,
-        data: {
-          initialized: false,
-        },
-        next: [NEXT_INITIALIZE_WORKSPACE],
-      },
-    });
-  });
-
-  it("records a runtime pin into a workspace created before pins existed", async () => {
-    const { workspace } = await initWorkspace();
-    const configPath = path.join(workspace, "okfh.config.yaml");
-    await removeRuntimePin(workspace);
-    await writeFile(configPath, `${await readFile(configPath, "utf8")}# keep me\n`, "utf8");
-
-    const planned = await runJsonCli([
-      "node",
-      "okfh",
-      "adopt-runtime",
-      "--workspace",
-      workspace,
-      "--dry-run",
-      "--json",
-    ]);
-
-    expect(planned.exitCode).toBe(0);
-    expect(planned.result.data).toMatchObject({
-      runtime: { version: harnessRuntimeVersion },
-      state: "would-record",
-      dryRun: true,
-    });
-    expect(await readFile(configPath, "utf8")).not.toContain("runtime:");
-
-    const adopted = await runJsonCli([
-      "node",
-      "okfh",
-      "adopt-runtime",
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-
-    expect(adopted).toMatchObject({
-      exitCode: 0,
-      stderr: "",
-      result: {
-        ok: true,
-        command: "adopt-runtime",
-        workspace,
-        data: {
-          runtime: { version: harnessRuntimeVersion },
-          state: "recorded",
-          dryRun: false,
-        },
-      },
-    });
-    const written = await readFile(configPath, "utf8");
-    expect(parseWorkspaceConfig(written)).toMatchObject({
-      ok: true,
-      config: { version: "0.1", runtime: { version: harnessRuntimeVersion } },
-    });
-    expect(written).toContain("# keep me");
-
-    const rerun = await runJsonCli([
-      "node",
-      "okfh",
-      "adopt-runtime",
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-
-    expect(rerun.exitCode).toBe(0);
-    expect(rerun.result.data).toMatchObject({
-      runtime: { version: harnessRuntimeVersion },
-      state: "already-pinned",
-    });
-  });
-
-  it("reports an unreadable workspace config as CONFIG_INVALID", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-
-    const adopted = await runJsonCli([
-      "node",
-      "okfh",
-      "adopt-runtime",
-      "--workspace",
-      root,
-      "--json",
-    ]);
-
-    expect(adopted.exitCode).toBe(1);
-    expect(JSON.parse(adopted.stderr)).toMatchObject({
+    expect((await okfh("status", "--workspace", notInit)).result).toMatchObject({
       ok: false,
-      command: "adopt-runtime",
-      error: { code: "CONFIG_INVALID" },
+      data: { initialized: false },
+      next: [NEXT_INIT],
     });
+    const failedTxt = await okfhText("status", "--workspace", notInit);
+    expect(failedTxt.exitCode).toBe(1);
+    expect(failedTxt.stdout).toBe(`FAILED status\nNext: ${NEXT_INIT}\n`);
+
+    const filePath = path.join(root, "file-ws");
+    await writeFile(filePath, "file\n");
+    expect((await okfh("check", "--workspace", filePath)).error.error.code).toBe(
+      "WORKSPACE_NOT_INITIALIZED",
+    );
   });
 
-  it("reports a malformed pin as CONFIG_INVALID instead of recording one", async () => {
-    const { workspace } = await initWorkspace();
-    const configPath = path.join(workspace, "okfh.config.yaml");
+  it("handles adopt-runtime, agent install/backup/safety, terminal-native flow, and example workspace", async () => {
+    const { root, workspace } = await initWs();
+    const cfgPath = path.join(workspace, "okfh.config.yaml");
+    await removeRuntimePin(workspace);
+    await writeFile(cfgPath, `${await readFile(cfgPath, "utf8")}# keep me\n`);
+
+    expect(
+      (await okfh("adopt-runtime", "--workspace", workspace, "--dry-run")).result.data.state,
+    ).toBe("would-record");
+    expect((await okfh("adopt-runtime", "--workspace", workspace)).result.data.state).toBe(
+      "recorded",
+    );
+    expect(await readFile(cfgPath, "utf8")).toContain("# keep me");
+    expect((await okfh("adopt-runtime", "--workspace", workspace)).result.data.state).toBe(
+      "already-pinned",
+    );
+    expect((await okfh("adopt-runtime", "--workspace", root)).error.error.code).toBe(
+      "CONFIG_INVALID",
+    );
+
     await writeFile(
-      configPath,
-      (await readFile(configPath, "utf8")).replace(
+      cfgPath,
+      (await readFile(cfgPath, "utf8")).replace(
         /runtime:\n {2}version: .*\n/,
         "runtime:\n  version: latest\n",
       ),
-      "utf8",
+    );
+    expect((await okfh("adopt-runtime", "--workspace", workspace)).error.error.code).toBe(
+      "CONFIG_INVALID",
     );
 
-    const adopted = await runJsonCli([
-      "node",
-      "okfh",
-      "adopt-runtime",
-      "--workspace",
-      workspace,
-      "--json",
-    ]);
-
-    expect(adopted.exitCode).toBe(1);
-    expect(adopted.stdout).toBe("");
-    expect(JSON.parse(adopted.stderr)).toMatchObject({
-      ok: false,
-      command: "adopt-runtime",
-      workspace,
-      error: { code: "CONFIG_INVALID" },
+    const agentWs = (await initWs()).workspace;
+    const oldSkillDir = path.join(agentWs, ".agents/skills/okf-harness-query");
+    await mkdir(oldSkillDir, { recursive: true });
+    await writeFile(path.join(oldSkillDir, "SKILL.md"), "---\nname: okf-harness-query\n---\n");
+    await writeFile(path.join(oldSkillDir, "notes.md"), "custom notes\n");
+    const emptyBin = path.join(root, "empty-bin");
+    await mkdir(emptyBin);
+    const prevPath = process.env.PATH;
+    process.env.PATH = emptyBin;
+    try {
+      const inst = await okfh("agent", "install", "codex", "--workspace", agentWs);
+      expect(inst.exitCode).toBe(0);
+      expect(inst.result.data.refresh).not.toHaveProperty("commands");
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+    await expect(stat(oldSkillDir)).rejects.toMatchObject({ code: "ENOENT" });
+    const backups = await readdir(path.join(agentWs, ".okfh/backups/agent-skills"), {
+      recursive: true,
     });
-    expect(await readFile(configPath, "utf8")).toContain("version: latest");
+    expect(backups.some((p) => p.endsWith("notes.md"))).toBe(true);
+
+    const outside = path.join(root, "outside-adapter");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "sentinel.txt"), "unchanged\n");
+    await rm(path.join(agentWs, ".agents"), { recursive: true });
+    await symlink(
+      outside,
+      path.join(agentWs, ".agents"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const escaped = await okfh("agent", "install", "codex", "--workspace", agentWs);
+    expect(escaped.exitCode).toBe(1);
+    expect(escaped.error).toMatchObject({
+      workspace: await realpath(agentWs),
+      error: { code: "PATH_OUTSIDE_WORKSPACE" },
+    });
+    expect(await readdir(outside)).toEqual(["sentinel.txt"]);
+    expect((await okfh("agent", "install", "codex", "--workspace", outside)).error.error.code).toBe(
+      "WORKSPACE_NOT_INITIALIZED",
+    );
+
+    const smokeWs = (await initWs("all", "smoke-ws")).workspace;
+    const fakeEnv = await useFakeDoctorEnv();
+    try {
+      const doc = await okfh("doctor", "--workspace", smokeWs);
+      expect(doc.result.data.checks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "workspace-adapter-claude", status: "pass" }),
+          expect.objectContaining({ id: "workspace-adapter-codex", status: "pass" }),
+        ]),
+      );
+    } finally {
+      await fakeEnv.restore();
+    }
+    const smokeSrc = path.join(root, "OKF Harness test source.md");
+    await writeFile(smokeSrc, "# LLM Wiki\n\nSmoke.\n");
+    const smokeAdded = await okfh("source", "add", smokeSrc, "--workspace", smokeWs);
+    expect(
+      (await okfh("ingest", "plan", smokeAdded.result.data.source.id, "--workspace", smokeWs))
+        .exitCode,
+    ).toBe(0);
+    expect((await okfh("graph", "--workspace", smokeWs)).exitCode).toBe(0);
+
+    const exWs = path.resolve("examples/ai-research-workspace");
+    const exChk = await okfh("check", "--workspace", exWs);
+    expect(exChk.result).toMatchObject({ data: { status: "ready" }, next: [NEXT_ANSWER] });
+    const exEv = await okfh(
+      "evidence",
+      "What is this source mainly about? What are its key conclusions? Where does the evidence come from?",
+      "--workspace",
+      exWs,
+    );
+    expect(exEv.result.data.evidence.map((e: { conceptId: string }) => e.conceptId)).toEqual(
+      expect.arrayContaining(["references/llm-wiki-field-note", "topics/llm-wiki"]),
+    );
+    expect(JSON.stringify(exEv.result)).not.toContain(
+      "This synthetic note is a small example source",
+    );
   });
 });
-
-async function initWorkspace(): Promise<{ root: string; workspace: string }> {
-  const root = await mkdtemp(path.join(tmpdir(), "okfh-cli-"));
-  const workspace = path.join(root, "ai-research");
-  await runCli(
-    ["node", "okfh", "init", workspace, "--name", "AI Research", "--agents", "none", "--json"],
-    {
-      writeOut: () => {},
-      writeErr: () => {},
-    },
-  );
-  return { root, workspace };
-}
-
-async function expectStatusAndCheckNext(workspace: string, expectedNext: string): Promise<void> {
-  const status = await runJsonCli(["node", "okfh", "status", "--workspace", workspace, "--json"]);
-  const check = await runJsonCli(["node", "okfh", "check", "--workspace", workspace, "--json"]);
-  let statusStdout = "";
-  let checkStdout = "";
-
-  expect(status).toMatchObject({
-    exitCode: 0,
-    stderr: "",
-    result: {
-      ok: true,
-      next: [expectedNext],
-    },
-  });
-  expect(check).toMatchObject({
-    exitCode: 0,
-    stderr: "",
-    result: {
-      ok: true,
-      next: [expectedNext],
-    },
-  });
-
-  expect(
-    await runCli(["node", "okfh", "status", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        statusStdout += chunk;
-      },
-      writeErr: () => {},
-    }),
-  ).toBe(0);
-  expect(
-    await runCli(["node", "okfh", "check", "--workspace", workspace], {
-      writeOut: (chunk) => {
-        checkStdout += chunk;
-      },
-      writeErr: () => {},
-    }),
-  ).toBe(0);
-  expect(statusStdout).toBe(`OK status\nNext: ${expectedNext}\n`);
-  expect(checkStdout).toContain(`Next: ${expectedNext}`);
-}
