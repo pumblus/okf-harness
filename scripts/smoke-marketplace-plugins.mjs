@@ -90,8 +90,12 @@ function run(command, args, env) {
     );
   return res.stdout;
 }
-const jRun = (cmd, args, env) => JSON.parse(run(cmd, args, env));
-const readJson = async (p) => JSON.parse(await readFile(p, "utf8"));
+function jRun(cmd, args, env) {
+  return JSON.parse(run(cmd, args, env));
+}
+async function readJson(p) {
+  return JSON.parse(await readFile(p, "utf8"));
+}
 
 async function listFiles(root) {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
