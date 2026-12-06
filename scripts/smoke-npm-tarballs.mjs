@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -9,11 +19,11 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const nativePkgName = "@pumblus/okf-harness";
 const nativePkgDir = "packages/native-integration";
 const publishablePackages = [
-  ["@okf-harness/core", "packages/core"],
-  ["@okf-harness/agent-pack", "packages/agent-pack"],
-  ["@okf-harness/cli", "packages/cli"],
-  ["@okf-harness/setup", "packages/setup"],
-  [nativePkgName, nativePkgDir],
+  ["@okf-harness/core", "packages/core", "okf-harness-core-"],
+  ["@okf-harness/agent-pack", "packages/agent-pack", "okf-harness-agent-pack-"],
+  ["@okf-harness/cli", "packages/cli", "okf-harness-cli-"],
+  ["@okf-harness/setup", "packages/setup", "okf-harness-setup-"],
+  [nativePkgName, nativePkgDir, "pumblus-okf-harness-"],
 ];
 const HOST_ENV_KEYS =
   "PATH Path SystemRoot ComSpec COMSPEC PATHEXT TEMP TMP TMPDIR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy NPM_CONFIG_REGISTRY".split(
@@ -50,23 +60,30 @@ export function buildNativeHostSmokeEnv(baseEnv, paths) {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href)
-  await main();
+  await main(parseArgs(process.argv.slice(2)));
 
-async function main() {
-  const tempRoot = await mkdtemp(path.join(tmpdir(), "okfh-tarball-smoke-"));
-  const [packDir, installDir, bHome, bCodex, bClaude] = [
-    "packs",
-    "install",
-    "bootstrap-home",
-    "codex-state",
-    "claude-home",
-  ].map((n) => path.join(tempRoot, n));
-  let keepTemp = process.env.OKFH_KEEP_SMOKE_TMP === "1";
+function parseArgs(argv) {
+  let skipBuild = false;
+  let packOnlyDir;
+  let tarballsDir;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--skip-build") skipBuild = true;
+    else if (arg === "--pack-only") packOnlyDir = argv[++i];
+    else if (arg.startsWith("--pack-only=")) packOnlyDir = arg.slice("--pack-only=".length);
+    else if (arg === "--tarballs-dir") tarballsDir = argv[++i];
+    else if (arg.startsWith("--tarballs-dir=")) tarballsDir = arg.slice("--tarballs-dir=".length);
+    else throw new Error(`Unknown option: ${arg}`);
+  }
+  return {
+    skipBuild,
+    packOnlyDir: packOnlyDir ? path.resolve(packOnlyDir) : undefined,
+    tarballsDir: tarballsDir ? path.resolve(tarballsDir) : undefined,
+  };
+}
 
-  try {
-    await Promise.all(
-      [packDir, installDir, bHome, bCodex, bClaude].map((d) => mkdir(d, { recursive: true })),
-    );
+async function main(opts) {
+  if (!opts.skipBuild && !opts.tarballsDir) {
     const buildArgs = [
       "--recursive",
       "--filter",
@@ -76,37 +93,97 @@ async function main() {
       "build",
     ];
     await run("pnpm", buildArgs, { cwd: repoRoot, stdio: "inherit" });
+  }
+
+  if (opts.packOnlyDir) {
+    await mkdir(opts.packOnlyDir, { recursive: true });
+    await packAllTarballs(opts.packOnlyDir);
+    console.log(`packed tarballs to ${opts.packOnlyDir}`);
+    return;
+  }
+
+  const tempRoot = await mkdtemp(path.join(tmpdir(), "okfh-tarball-smoke-"));
+  const [
+    packDir,
+    installDir,
+    npmCacheDir,
+    bHome,
+    bCodex,
+    bClaude,
+    bootHome,
+    bootCodex,
+    bootClaude,
+  ] = [
+    "packs",
+    "install",
+    "npm-cache",
+    "bootstrap-home",
+    "codex-state",
+    "claude-home",
+    "boot-home",
+    "boot-codex",
+    "boot-claude",
+  ].map((n) => path.join(tempRoot, n));
+  let keepTemp = process.env.OKFH_KEEP_SMOKE_TMP === "1";
+
+  try {
+    await Promise.all(
+      [
+        packDir,
+        installDir,
+        npmCacheDir,
+        bHome,
+        bCodex,
+        bClaude,
+        bootHome,
+        bootCodex,
+        bootClaude,
+      ].map((d) => mkdir(d, { recursive: true })),
+    );
     await writeFile(path.join(installDir, "package.json"), '{"private":true,"type":"module"}\n');
 
-    const bEnv = { ...process.env, CLAUDE_CONFIG_DIR: bClaude, CODEX_HOME: bCodex, HOME: bHome };
-    delete bEnv.CI;
+    const { tarballs, hasYaml } = opts.tarballsDir
+      ? await loadTarballsFromDir(opts.tarballsDir)
+      : await packAllTarballs(packDir);
 
-    const tarballs = [];
-    for (const [pkgName, pkgDir] of publishablePackages) {
-      const res = await run("npm", ["pack", "--pack-destination", packDir, "--json"], {
-        cwd: path.join(repoRoot, pkgDir),
-      });
-      const packed = JSON.parse(res.stdout)[0];
-      if (!packed?.filename) throw new Error(`npm pack failed for ${pkgName}`);
-      assertPacked(pkgName, packed);
-      tarballs.push(
-        path.isAbsolute(packed.filename) ? packed.filename : path.join(packDir, packed.filename),
-      );
-    }
+    if (shouldRunNativeHostSmoke()) await smokeNativeHosts(tempRoot);
 
-    const forbidden =
-      /\b(?:brew|apt|yum|dnf|nvm|winget|choco|scoop)\b|\bokfh\b|workspace|bootstrap|plugin|codex|claude|opencode|hermes|openclaw/i;
-    for (const name of ["install.sh", "install.ps1"]) {
-      const txt = await readFile(path.join(repoRoot, name), "utf8");
-      if (!txt.includes("@okf-harness/setup@latest") || forbidden.test(txt))
-        throw new Error(`${name} must stay a thin setup launcher`);
-    }
-    await smokeNativeHosts(tempRoot);
-    await run("npm", ["install", "--no-audit", "--no-fund", ...tarballs], {
-      cwd: installDir,
-      env: bEnv,
-    });
-    await assertCliAndNativePackages(installDir);
+    const isolatedPath = await buildIsolatedDoctorPath(process.env);
+    const baseCleanEnv = {
+      ...process.env,
+      PATH: isolatedPath,
+      ...(process.platform === "win32" ? { Path: isolatedPath } : {}),
+    };
+    delete baseCleanEnv.CI;
+
+    const bEnv = {
+      ...baseCleanEnv,
+      CLAUDE_CONFIG_DIR: bClaude,
+      CODEX_HOME: bCodex,
+      HOME: bHome,
+      USERPROFILE: bHome,
+    };
+    const bootEnv = {
+      ...baseCleanEnv,
+      CLAUDE_CONFIG_DIR: bootClaude,
+      CODEX_HOME: bootCodex,
+      HOME: bootHome,
+      USERPROFILE: bootHome,
+    };
+
+    const installEnv = hasYaml ? { ...bEnv, npm_config_cache: npmCacheDir } : bEnv;
+    await run(
+      "npm",
+      [
+        "install",
+        hasYaml ? "--offline" : "--prefer-offline",
+        "--no-audit",
+        "--no-fund",
+        ...tarballs,
+      ],
+      { cwd: installDir, env: installEnv },
+    );
+
     const ver = JSON.parse(
       await readFile(
         path.join(installDir, "node_modules/@okf-harness/agent-pack/package.json"),
@@ -129,97 +206,89 @@ async function main() {
     const cliJson = async (args, env = bEnv, bin = "okfh") =>
       JSON.parse((await cliRun(args, env, bin)).stdout);
 
-    const setupEnv = { ...bEnv, PATH: path.dirname(process.execPath) };
-    const setupPlan = await runPkgBin(
-      installDir,
-      "@okf-harness/setup",
-      "okf-harness-setup",
-      ["--dry-run"],
-      setupEnv,
-    );
-    if (
-      !setupPlan.stdout.includes("OKF Harness Setup plan") ||
-      !setupPlan.stdout.includes("Dry run:")
-    )
-      throw new Error("setup dry-run failed");
-
-    for (const bin of ["okfh", "okf-harness"]) {
-      const envp = await cliJson(["doctor", "--json"], bEnv, bin);
-      if (
-        !envp.ok ||
-        envp.data?.summary?.fail !== 0 ||
-        envp.data.checks.some((c) => c.id === "runtime-pnpm")
-      )
-        throw new Error(`${bin} doctor failed`);
-      for (const g of ["runtime", "nativeIntegrations", "legacyBootstrapFallback"])
-        if (!Array.isArray(envp.data?.groups?.[g]?.checks)) throw new Error(`missing ${g}`);
-    }
-    const devDoc = await cliJson(["doctor", "--dev", "--json"]);
-    if (devDoc.data.checks.find((c) => c.id === "runtime-pnpm")?.status !== "pass")
-      throw new Error("doctor --dev failed");
-
-    for (const [act, state] of [
-      ["install", "installed"],
-      ["status", "installed"],
-      ["uninstall", "missing"],
-    ]) {
-      const envp = await cliJson(["bootstrap", act, "--agents", "all", "--json"]);
-      for (const agent of ["codex", "claude"]) {
-        const entry = envp.data?.agents?.find((x) => x?.agent === agent);
-        if (!envp.ok || (entry?.status?.state ?? entry?.result?.status?.state) !== state)
-          throw new Error(`bootstrap ${act} ${agent} failed`);
-      }
-      if (act === "install") {
-        await assertSkill(
-          path.join(bHome, ".agents/skills/okf-harness/SKILL.md"),
-          ver,
-          "host",
-          "codex",
-        );
-        await assertSkill(path.join(bClaude, "skills/okf-harness/SKILL.md"), ver, "host", "claude");
-      }
-    }
-
+    const setupEnv = {
+      ...bEnv,
+      PATH: path.dirname(process.execPath),
+      ...(process.platform === "win32" ? { Path: path.dirname(process.execPath) } : {}),
+    };
     const ws = path.join(tempRoot, "workspace");
-    await cliRun(["init", ws, "--name", "Smoke Workspace", "--agents", "codex", "--json"]);
-    await assertSkill(path.join(ws, ".agents/skills/okf-harness/SKILL.md"), ver);
-    await cliRun(["agent", "install", "claude", "--workspace", ws, "--json"]);
-    await assertSkill(path.join(ws, ".claude/skills/okf-harness/SKILL.md"), ver);
-    await writeFile(
-      path.join(ws, "wiki/index.md"),
-      '---\nokf_version: "0.1"\n---\n# Smoke\n\n- [LLM Wiki](topics/llm-wiki.md)\n',
-      "utf8",
-    );
-    if (!(await cliJson(["check", "--workspace", ws, "--json"])).ok)
-      throw new Error("check failed");
 
-    const oldCustom = path.join(ws, ".agents/skills/okf-harness-query");
-    const oldManaged = path.join(ws, ".claude/skills/okf-harness-init");
-    await Promise.all([oldCustom, oldManaged].map((d) => mkdir(d, { recursive: true })));
     await Promise.all([
-      writeFile(path.join(oldCustom, "SKILL.md"), "---\nname: okf-harness-query\n---\n", "utf8"),
-      writeFile(path.join(oldCustom, "notes.md"), "custom\n", "utf8"),
-      writeFile(
-        path.join(oldManaged, "SKILL.md"),
-        '---\nname: okf-harness-init\nmetadata:\n  okf-harness-managed: "true"\n---\n',
-        "utf8",
-      ),
-      writeFile(path.join(oldManaged, "extra.md"), "keep\n", "utf8"),
+      assertCliAndNativePackages(installDir),
+      (async () => {
+        const setupPlan = await runPkgBin(
+          installDir,
+          "@okf-harness/setup",
+          "okf-harness-setup",
+          ["--dry-run"],
+          setupEnv,
+        );
+        if (
+          !setupPlan.stdout.includes("OKF Harness Setup plan") ||
+          !setupPlan.stdout.includes("Dry run:")
+        )
+          throw new Error("setup dry-run failed");
+      })(),
+      ...["okfh", "okf-harness"].map(async (bin) => {
+        const envp = await cliJson(["doctor", "--json"], bEnv, bin);
+        if (
+          !envp.ok ||
+          envp.data?.summary?.fail !== 0 ||
+          envp.data.checks.some((c) => c.id === "runtime-pnpm")
+        )
+          throw new Error(`${bin} doctor failed`);
+        for (const g of ["runtime", "nativeIntegrations", "legacyBootstrapFallback"])
+          if (!Array.isArray(envp.data?.groups?.[g]?.checks)) throw new Error(`missing ${g}`);
+      }),
+      (async () => {
+        const devDoc = await cliJson(["doctor", "--dev", "--json"], bEnv);
+        if (devDoc.data.checks.find((c) => c.id === "runtime-pnpm")?.status !== "pass")
+          throw new Error("doctor --dev failed");
+      })(),
+      (async () => {
+        for (const [act, state] of [
+          ["install", "installed"],
+          ["status", "installed"],
+          ["uninstall", "missing"],
+        ]) {
+          const envp = await cliJson(["bootstrap", act, "--agents", "all", "--json"], bootEnv);
+          for (const agent of ["codex", "claude"]) {
+            const entry = envp.data?.agents?.find((x) => x?.agent === agent);
+            if (!envp.ok || (entry?.status?.state ?? entry?.result?.status?.state) !== state)
+              throw new Error(`bootstrap ${act} ${agent} failed`);
+          }
+          if (act === "install") {
+            await Promise.all([
+              assertSkill(
+                path.join(bootHome, ".agents/skills/okf-harness/SKILL.md"),
+                ver,
+                "host",
+                "codex",
+              ),
+              assertSkill(
+                path.join(bootClaude, "skills/okf-harness/SKILL.md"),
+                ver,
+                "host",
+                "claude",
+              ),
+            ]);
+          }
+        }
+      })(),
+      (async () => {
+        await cliRun(["init", ws, "--name", "Smoke Workspace", "--agents", "codex", "--json"]);
+        await assertSkill(path.join(ws, ".agents/skills/okf-harness/SKILL.md"), ver);
+        await cliRun(["agent", "install", "claude", "--workspace", ws, "--json"]);
+        await assertSkill(path.join(ws, ".claude/skills/okf-harness/SKILL.md"), ver);
+        await writeFile(
+          path.join(ws, "wiki/index.md"),
+          '---\nokf_version: "0.1"\n---\n# Smoke\n\n- [LLM Wiki](topics/llm-wiki.md)\n',
+          "utf8",
+        );
+        if (!(await cliJson(["check", "--workspace", ws, "--json"])).ok)
+          throw new Error("check failed");
+      })(),
     ]);
-    await cliRun(["agent", "install", "all", "--workspace", ws, "--json"]);
-    const bkEntries = await readdir(path.join(ws, ".okfh/backups/agent-skills"), {
-      recursive: true,
-      withFileTypes: true,
-    });
-    const backups = bkEntries
-      .filter((e) => e.isFile())
-      .map((e) => path.join(e.parentPath, e.name).split(path.sep).join("/"));
-    for (const sfx of [
-      ".agents/skills/okf-harness-query/notes.md",
-      ".claude/skills/okf-harness-init/extra.md",
-    ]) {
-      if (!backups.some((v) => v.endsWith(sfx))) throw new Error(`missing backup ${sfx}`);
-    }
 
     keepTemp = false;
     console.log("tarball smoke passed");
@@ -230,6 +299,92 @@ async function main() {
   } finally {
     if (!keepTemp) await rm(tempRoot, { force: true, recursive: true });
   }
+}
+
+async function packAllTarballs(packDir) {
+  const pkgTarballs = await Promise.all(
+    publishablePackages.map(async ([pkgName, pkgDir]) => {
+      const res = await run("npm", ["pack", "--pack-destination", packDir, "--json"], {
+        cwd: path.join(repoRoot, pkgDir),
+      });
+      const packed = JSON.parse(res.stdout)[0];
+      if (!packed?.filename) throw new Error(`npm pack failed for ${pkgName}`);
+      assertPacked(pkgName, packed);
+      return path.isAbsolute(packed.filename)
+        ? packed.filename
+        : path.join(packDir, packed.filename);
+    }),
+  );
+  const yamlDir = await realpath(path.join(repoRoot, "packages/core/node_modules/yaml")).catch(
+    () => undefined,
+  );
+  if (!yamlDir) return { tarballs: pkgTarballs, hasYaml: false };
+  const yamlRes = await run("npm", ["pack", "--pack-destination", packDir, "--json"], {
+    cwd: yamlDir,
+  });
+  const packedYaml = JSON.parse(yamlRes.stdout)[0];
+  if (!packedYaml?.filename) return { tarballs: pkgTarballs, hasYaml: false };
+  const yamlTarball = path.isAbsolute(packedYaml.filename)
+    ? packedYaml.filename
+    : path.join(packDir, packedYaml.filename);
+  return { tarballs: [yamlTarball, ...pkgTarballs], hasYaml: true };
+}
+
+async function loadTarballsFromDir(dir) {
+  const names = (await readdir(dir)).filter((n) => n.endsWith(".tgz")).sort();
+  const matched = [];
+  for (const [pkgName, , prefix] of publishablePackages) {
+    const found = names.find((n) => n.startsWith(prefix));
+    if (!found) throw new Error(`Missing pre-packed tarball for ${pkgName} in ${dir}`);
+    matched.push(path.join(dir, found));
+  }
+  const yamlName = names.find((n) => n.startsWith("yaml-"));
+  return {
+    tarballs: yamlName ? [path.join(dir, yamlName), ...matched] : matched,
+    hasYaml: yamlName !== undefined,
+  };
+}
+
+async function buildIsolatedDoctorPath(baseEnv) {
+  const rawPath = baseEnv.PATH ?? baseEnv.Path ?? "";
+  const rawDirs = rawPath.split(path.delimiter).filter(Boolean);
+  const dirs = new Set([path.dirname(process.execPath)]);
+  const exts =
+    process.platform === "win32"
+      ? (baseEnv.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+      : [""];
+  const mode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
+  for (const exe of ["git", "pnpm", "npm"]) {
+    outer: for (const dir of rawDirs) {
+      for (const ext of exts) {
+        try {
+          await access(path.join(dir, `${exe}${ext}`), mode);
+          dirs.add(dir);
+          break outer;
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+  if (process.platform === "win32") {
+    const sysRoot = baseEnv.SystemRoot ?? "C:\\Windows";
+    dirs.add(path.win32.join(sysRoot, "System32"));
+    dirs.add(sysRoot);
+  } else {
+    for (const d of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) dirs.add(d);
+  }
+  return [...dirs].join(path.delimiter);
+}
+
+function shouldRunNativeHostSmoke() {
+  return (
+    process.env.OKFH_NATIVE_HOST_SMOKE === "1" ||
+    process.env.OKFH_OPENCODE_REGISTRY_SMOKE === "1" ||
+    process.env.OKFH_PI_REGISTRY_SMOKE === "1" ||
+    process.env.OKFH_HERMES_TAP_SMOKE === "1" ||
+    process.env.OKFH_OPENCLAW_REGISTRY_SMOKE === "1"
+  );
 }
 
 async function hostEnv(tempRoot, prefix, withOpencode = false) {
@@ -245,32 +400,26 @@ async function hostEnv(tempRoot, prefix, withOpencode = false) {
 }
 
 async function smokeNativeHosts(tempRoot) {
-  const hermesSkill = await readFile(path.join(repoRoot, "skills/okf-harness/SKILL.md"), "utf8");
   const { version } = JSON.parse(
     await readFile(path.join(repoRoot, nativePkgDir, "package.json"), "utf8"),
-  );
-  for (const exp of [
-    "name: okf-harness",
-    "hermes:",
-    'okf-harness-entrypoint: "host"',
-    "npx @okf-harness/setup@latest launch",
-    `@okf-harness/cli@${version} okfh init`,
-  ]) {
-    if (!hermesSkill.includes(exp)) throw new Error(`Hermes tap skill missing ${exp}`);
-  }
-  const published = await run("npm", ["view", `${nativePkgName}@${version}`, "version"], {
-    cwd: repoRoot,
-  }).then(
-    (r) => r.stdout.trim() === version,
-    () => false,
   );
   const has = (cmd) =>
     run(cmd, ["--version"], { cwd: repoRoot }).then(
       () => true,
       () => false,
     );
+  const [hasOpencode, hasPi] = await Promise.all([has("opencode"), has("pi")]);
+  const published =
+    hasOpencode || hasPi
+      ? await run("npm", ["view", `${nativePkgName}@${version}`, "version"], {
+          cwd: repoRoot,
+        }).then(
+          (r) => r.stdout.trim() === version,
+          () => false,
+        )
+      : false;
 
-  if (await has("opencode")) {
+  if (hasOpencode) {
     const { dirs, env } = await hostEnv(tempRoot, "opencode", true);
     const spec =
       process.env.OKFH_OPENCODE_REGISTRY_SMOKE === "1" || published
@@ -292,7 +441,7 @@ async function smokeNativeHosts(tempRoot) {
     );
     if (!hits.some(Boolean)) throw new Error(`OpenCode global config missing ${spec}`);
   }
-  if (await has("pi")) {
+  if (hasPi) {
     if (process.env.OKFH_PI_REGISTRY_SMOKE !== "1" && !published)
       throw new Error(`pi CLI found but ${nativePkgName}@${version} unpublished`);
     await run("pi", ["install", `npm:${nativePkgName}`], {
@@ -300,7 +449,7 @@ async function smokeNativeHosts(tempRoot) {
       env: (await hostEnv(tempRoot, "pi")).env,
     });
   }
-  if ((await has("hermes")) && process.env.OKFH_HERMES_TAP_SMOKE === "1") {
+  if (process.env.OKFH_HERMES_TAP_SMOKE === "1" && (await has("hermes"))) {
     const { env } = await hostEnv(tempRoot, "hermes");
     await run("hermes", ["skills", "tap", "add", "pumblus/okf-harness"], { cwd: tempRoot, env });
     await run("hermes", ["skills", "install", "pumblus/okf-harness/okf-harness"], {

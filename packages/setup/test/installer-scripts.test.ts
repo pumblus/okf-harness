@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -95,9 +96,15 @@ async function createInstallerFixture(): Promise<{ argsFile: string; bin: string
 
 async function findCommand(cmd: string): Promise<string | undefined> {
   const exts = process.platform === "win32" ? [cmd, `${cmd}.cmd`, `${cmd}.exe`] : [cmd];
+  const mode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
   for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
     for (const c of exts) {
       const full = path.join(dir, c);
+      try {
+        await access(full, mode);
+      } catch {
+        continue;
+      }
       if ((await run(full, ["--version"], process.env)).code === 0) return full;
     }
   }

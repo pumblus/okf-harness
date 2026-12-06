@@ -61,20 +61,33 @@ if (process.argv.includes("--check")) {
 }
 
 function demoteHeadings(markdown, levels) {
-  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
   return markdown
     .split("\n")
     .map((line) => {
-      if (line.startsWith("```")) {
-        inFence = !inFence;
-        return line;
+      if (fenceLen === 0) {
+        const m = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line);
+        const marker = m?.[1];
+        if (
+          m !== null &&
+          marker !== undefined &&
+          (marker[0] !== "`" || !line.slice(m.index + marker.length).includes("`"))
+        ) {
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+          return line;
+        }
+        return line.replace(/^(#{1,6})(\s+)/, (_, hashes, space) => {
+          return `${"#".repeat(Math.min(6, hashes.length + levels))}${space}`;
+        });
       }
-      if (inFence) {
-        return line;
+      const trimmed = line.replace(/^[ ]{0,3}/, "").replace(/[ \t]+$/, "");
+      if (trimmed.length >= fenceLen && [...trimmed].every((ch) => ch === fenceChar)) {
+        fenceChar = "";
+        fenceLen = 0;
       }
-      return line.replace(/^(#{1,6})(\s+)/, (_, hashes, space) => {
-        return `${"#".repeat(Math.min(6, hashes.length + levels))}${space}`;
-      });
+      return line;
     })
     .join("\n");
 }

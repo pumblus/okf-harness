@@ -12,6 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { resolveWorkspaceRoot } from "@okf-harness/core";
 import { describe, expect, it } from "vitest";
 import {
   addSource,
@@ -28,7 +29,8 @@ import {
 
 describe("@okf-harness/cli sources, ingest plans, answer queries, and closed maintenance loop", () => {
   it("registers, deduplicates, suffixes, locks, dry-runs, and rolls back local and URL sources", async () => {
-    const { root, workspace } = await initWs();
+    const [{ root, workspace }, { workspace: raceWs }, { workspace: rbWs }, { workspace: symWs }] =
+      await Promise.all([initWs(), initWs(), initWs(), initWs()]);
     const priv = path.join(root, "private-client/llm-wiki.md");
     const body = "# LLM Wiki\n\nSource notes.\n";
     await mkdir(path.dirname(priv), { recursive: true });
@@ -88,7 +90,6 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
     const listed = await okfh("source", "list", "--workspace", workspace);
     expect(listed.result.data.sources.length).toBe(3);
 
-    const raceWs = (await initWs()).workspace;
     const p1 = path.join(root, "r1/paper.md");
     const p2 = path.join(root, "r2/paper.md");
     await mkdir(path.dirname(p1), { recursive: true });
@@ -109,14 +110,12 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
     expect((await okfh("source", "add", p2, "--workspace", raceWs)).exitCode).toBe(5);
     await rm(path.join(raceWs, ".okfh/source-add.lock"));
 
-    const rbWs = (await initWs()).workspace;
     await chmod(path.join(rbWs, ".okfh/manifest.jsonl"), 0o444);
     const rb = await okfh("source", "add", dryIn, "--workspace", rbWs);
     expect(rb.exitCode).toBe(5);
     expect(rb.error.error.code).toBe("SOURCE_REGISTRATION_FAILED");
     expect(await listRawSourceFiles(rbWs)).toEqual(["raw/sources/README.md"]);
 
-    const symWs = (await initWs()).workspace;
     const outside = path.join(root, "outside");
     await mkdir(outside);
     await writeFile(path.join(outside, "sentinel.txt"), "unchanged\n");
@@ -136,7 +135,11 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
   });
 
   it("reconciles source revisions, validates ledger safety, and generates deterministic ingest plans", async () => {
-    const { root, workspace } = await initWs();
+    const [{ root, workspace }, { workspace: planWs }, { workspace: qWs }] = await Promise.all([
+      initWs(),
+      initWs(),
+      initWs(),
+    ]);
     const paper = path.join(root, "paper.md");
     await writeFile(paper, "# Paper v1\n");
     const v1 = await addSource(workspace, paper);
@@ -196,7 +199,6 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
         .error.error.code,
     ).toBe("RECONCILIATION_LEDGER_PATH_UNSAFE");
 
-    const planWs = (await initWs()).workspace;
     await writeFile(
       path.join(planWs, "wiki/references/alpha-priority.md"),
       "---\ntype: Reference\ntitle: Alpha Priority\ntags: [alpha]\n---\n",
@@ -221,7 +223,6 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
     ).toBe(true);
     expect(capped.result.data).not.toHaveProperty("suggestedNewConcept");
 
-    const qWs = (await initWs()).workspace;
     const qIn = path.join(root, "quantum-notes.md");
     await writeFile(qIn, "# Body\n");
     const qSrc = await addSource(qWs, qIn);
@@ -256,31 +257,39 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
     const root = await makeTempDir("okfh-query-");
     const ws = path.join(root, "ai-research");
     await cp(path.resolve("packages/core/test/fixtures/valid-workspace"), ws, { recursive: true });
-    const prevCwd = process.cwd();
-    process.chdir(path.join(ws, "wiki/topics"));
-    try {
-      const st = await okfh("status");
-      expect(st.result.data.capabilities).toEqual({
-        evidence: "available",
-        search: "available",
-        read: "available",
-        graph: "available",
-      });
-      expect((await okfh("search", "LLM Wiki")).result.data.totalMatches).toBe(2);
-      expect((await okfh("evidence", "zqxjv noremote")).result.data.limits).toEqual([
-        { code: "NO_MATCHES", message: expect.any(String) },
-      ]);
-      const bounded = await okfh("evidence", "LLM Wiki", "--budget", "large", "--max-chars", "12");
-      expect(bounded.result.data.budget).toMatchObject({
-        preset: "large",
-        maxChars: 12,
-        override: true,
-      });
-      expect((await okfh("read", "topics/llm-wiki")).result.data.content.mode).toBe("preview");
-      expect((await okfh("graph")).result.data.stats.nodes).toBe(2);
-    } finally {
-      process.chdir(prevCwd);
-    }
+    expect(await resolveWorkspaceRoot({ startDir: path.join(ws, "wiki/topics") })).toBe(
+      path.resolve(ws),
+    );
+    const st = await okfh("status", "--workspace", ws);
+    expect(st.result.data.capabilities).toEqual({
+      evidence: "available",
+      search: "available",
+      read: "available",
+      graph: "available",
+    });
+    expect((await okfh("search", "LLM Wiki", "--workspace", ws)).result.data.totalMatches).toBe(2);
+    expect(
+      (await okfh("evidence", "zqxjv noremote", "--workspace", ws)).result.data.limits,
+    ).toEqual([{ code: "NO_MATCHES", message: expect.any(String) }]);
+    const bounded = await okfh(
+      "evidence",
+      "LLM Wiki",
+      "--budget",
+      "large",
+      "--max-chars",
+      "12",
+      "--workspace",
+      ws,
+    );
+    expect(bounded.result.data.budget).toMatchObject({
+      preset: "large",
+      maxChars: 12,
+      override: true,
+    });
+    expect(
+      (await okfh("read", "topics/llm-wiki", "--workspace", ws)).result.data.content.mode,
+    ).toBe("preview");
+    expect((await okfh("graph", "--workspace", ws)).result.data.stats.nodes).toBe(2);
 
     await writeFile(path.join(ws, "wiki/-dash.md"), "---\ntype: Topic\ntitle: Dash\n---\n# Body\n");
     const dash = await runJsonCli([

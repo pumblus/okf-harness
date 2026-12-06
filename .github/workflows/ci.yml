@@ -6,12 +6,42 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.6
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -w run lint
+      - run: pnpm -w run typecheck
+      - run: pnpm -w run site:build
+      - run: pnpm -w run build
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --pack-only .tmp-tarballs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarballs
+          path: .tmp-tarballs/*.tgz
+          retention-days: 1
+          if-no-files-found: error
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir .tmp-tarballs
+
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
     steps:
@@ -25,8 +55,32 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm site:build
-      - run: pnpm smoke:tarball
+      - run: pnpm -w run test
+
+  smoke:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 22
+          - os: macos-latest
+            node: 24
+          - os: windows-latest
+            node: 24
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.6
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarballs
+          path: .tmp-tarballs
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir .tmp-tarballs

@@ -283,21 +283,21 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
         expect.objectContaining({ id: "workspace-adapter-codex", status: "warn" }),
       );
 
-      const prevCwd = process.cwd();
-      process.chdir(root);
-      try {
-        const noWs = await okfh("doctor");
-        expect(noWs.exitCode).toBe(0);
-        expect(noWs.result.workspace).toBeNull();
-        expect(noWs.result.warnings).toContainEqual(
-          expect.objectContaining({ code: "WORKSPACE_RESOLUTION" }),
-        );
-        expect((await okfh("doctor", "--dev")).result.data.checks).toContainEqual(
-          expect.objectContaining({ id: "runtime-pnpm", status: "pass" }),
-        );
-      } finally {
-        process.chdir(prevCwd);
-      }
+      const noWsDoc = await runDoctor({ startDir: root });
+      expect(noWsDoc.ok).toBe(true);
+      expect(noWsDoc.workspace).toBeNull();
+      expect(noWsDoc.checks).toContainEqual(
+        expect.objectContaining({ id: "workspace-resolution", status: "warn" }),
+      );
+      const noWs = await okfh("doctor");
+      expect(noWs.exitCode).toBe(0);
+      expect(noWs.result.workspace).toBeNull();
+      expect(noWs.result.warnings).toContainEqual(
+        expect.objectContaining({ code: "WORKSPACE_RESOLUTION" }),
+      );
+      expect((await okfh("doctor", "--dev")).result.data.checks).toContainEqual(
+        expect.objectContaining({ id: "runtime-pnpm", status: "pass" }),
+      );
 
       const uninit = path.join(root, "uninit");
       await mkdir(uninit);
@@ -467,7 +467,17 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
   });
 
   it("drives history, checkpoint, legacy adoption, and restore without leaking git vocabulary", async () => {
-    const { root, workspace } = await initWs();
+    const [
+      { root, workspace },
+      { workspace: bareLegacy },
+      { workspace: emptyGitLegacy },
+      { workspace: eWs, llmWikiInput, llmWiki },
+    ] = await Promise.all([
+      initWs(),
+      initWs("none", "bare-legacy"),
+      initWs("none", "empty-git"),
+      makeTempDir("okfh-rec-").then(seedPublicEvolutionWorkspace),
+    ]);
     const initHist = await okfh("history", "--workspace", workspace);
     expect(initHist.result.data.completions).toEqual([]);
     expect(JSON.stringify(initHist.result)).not.toMatch(NO_SUBSTRATE_WORDS);
@@ -485,21 +495,22 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       (await okfh("restore", "completion_missing", "--workspace", workspace)).error.error.code,
     ).toBe("COMPLETION_NOT_FOUND");
 
-    const bareLegacy = (await initWs("none", "bare-legacy")).workspace;
-    await rm(path.join(bareLegacy, ".git"), { recursive: true, force: true });
-    const emptyGitLegacy = (await initWs("none", "empty-git")).workspace;
-    await rm(path.join(emptyGitLegacy, ".git"), { recursive: true, force: true });
-    await execFileAsync("git", ["init", "--quiet"], { cwd: emptyGitLegacy });
-    for (const lw of [bareLegacy, emptyGitLegacy]) {
-      const cp = await okfh("checkpoint", "--judgment", "Adopted.", "--workspace", lw);
-      expect(cp.exitCode).toBe(0);
-      expect((await okfh("history", "--workspace", lw)).result.data.completions).toEqual([
-        cp.result.data.completion,
-      ]);
-    }
+    await Promise.all([
+      rm(path.join(bareLegacy, ".git"), { recursive: true, force: true }),
+      rm(path.join(emptyGitLegacy, ".git"), { recursive: true, force: true }).then(() =>
+        execFileAsync("git", ["init", "--quiet"], { cwd: emptyGitLegacy }),
+      ),
+    ]);
+    await Promise.all(
+      [bareLegacy, emptyGitLegacy].map(async (lw) => {
+        const cp = await okfh("checkpoint", "--judgment", "Adopted.", "--workspace", lw);
+        expect(cp.exitCode).toBe(0);
+        expect((await okfh("history", "--workspace", lw)).result.data.completions).toEqual([
+          cp.result.data.completion,
+        ]);
+      }),
+    );
 
-    const evoRoot = await makeTempDir("okfh-rec-");
-    const { workspace: eWs, llmWikiInput, llmWiki } = await seedPublicEvolutionWorkspace(evoRoot);
     const topic = path.join(eWs, "wiki/topics/compounding-knowledge.md");
     const hallucinated = path.join(eWs, "wiki/topics/hallucinated.md");
     const outputs: string[] = [];

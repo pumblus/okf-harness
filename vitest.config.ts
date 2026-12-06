@@ -11,6 +11,7 @@ export default defineConfig({
   test: {
     include: ["packages/*/test/**/*.test.ts"],
     passWithNoTests: false,
+    pool: "threads",
     testTimeout: 10_000,
   },
 });

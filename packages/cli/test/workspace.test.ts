@@ -144,7 +144,13 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
       error: { code: "commander.unknownCommand" },
     });
 
-    const { root, workspace } = await initWs();
+    const [
+      { root, workspace },
+      { workspace: urlWs },
+      { workspace: blockedWs },
+      { workspace: badMfWs },
+      { workspace: badCfgWs },
+    ] = await Promise.all([initWs(), initWs(), initWs(), initWs(), initWs()]);
     const st = await okfh("status", "--workspace", workspace);
     expect(st.result).toMatchObject({
       ok: true,
@@ -168,7 +174,6 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     expect(chkTxt).toContain("Status: Ready");
     expect(chkTxt).toContain("Currency: no promoted sources to reconcile");
 
-    const urlWs = (await initWs()).workspace;
     await okfh("source", "add", "https://example.com/a", "--workspace", urlWs);
     expect((await okfh("status", "--workspace", urlWs)).result.next).toEqual([NEXT_URL]);
     expect((await okfh("check", "--workspace", urlWs)).result.next).toEqual([NEXT_URL]);
@@ -202,7 +207,6 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     expect(driftedChk.exitCode).toBe(0);
     expect(driftedChk.result.next).toEqual([NEXT_FINDINGS]);
 
-    const blockedWs = (await initWs()).workspace;
     await writeFile(path.join(blockedWs, "wiki/topics/bad.md"), "# Missing fm\n");
     const blockedSt = await okfh("status", "--workspace", blockedWs);
     expect(blockedSt.exitCode).toBe(1);
@@ -211,13 +215,11 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     expect(blockedChk.exitCode).toBe(1);
     expect(blockedChk.result.next).toEqual([NEXT_CONFORMANCE]);
 
-    const badMfWs = (await initWs()).workspace;
     await writeFile(path.join(badMfWs, ".okfh/manifest.jsonl"), "not-json\n");
     expect((await okfhText("check", "--workspace", badMfWs)).stdout).toContain(
       "Currency: not sealed (MANIFEST_INVALID)",
     );
 
-    const badCfgWs = (await initWs()).workspace;
     await writeFile(path.join(badCfgWs, "okfh.config.yaml"), "not: valid\n");
     expect(
       (await okfh("check", "--workspace", badCfgWs)).result.data.currency.diagnostics,
@@ -246,7 +248,9 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
   });
 
   it("handles adopt-runtime, agent install/backup/safety, terminal-native flow, and example workspace", async () => {
-    const { root, workspace } = await initWs();
+    const [{ root, workspace }, { workspace: agentWs }, { workspace: smokeWs }] = await Promise.all(
+      [initWs(), initWs(), initWs("all", "smoke-ws")],
+    );
     const cfgPath = path.join(workspace, "okfh.config.yaml");
     await removeRuntimePin(workspace);
     await writeFile(cfgPath, `${await readFile(cfgPath, "utf8")}# keep me\n`);
@@ -276,7 +280,6 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
       "CONFIG_INVALID",
     );
 
-    const agentWs = (await initWs()).workspace;
     const oldSkillDir = path.join(agentWs, ".agents/skills/okf-harness-query");
     await mkdir(oldSkillDir, { recursive: true });
     await writeFile(path.join(oldSkillDir, "SKILL.md"), "---\nname: okf-harness-query\n---\n");
@@ -319,7 +322,6 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
       "WORKSPACE_NOT_INITIALIZED",
     );
 
-    const smokeWs = (await initWs("all", "smoke-ws")).workspace;
     const fakeEnv = await useFakeDoctorEnv();
     try {
       const doc = await okfh("doctor", "--workspace", smokeWs);
