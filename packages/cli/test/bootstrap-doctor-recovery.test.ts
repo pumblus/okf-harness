@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { access, chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { accessSync, constants } from "node:fs";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -29,17 +29,37 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-async function gitDirOnPath(searchPath: string | undefined): Promise<string> {
+function hasGitOnPath(searchPath: string | undefined): boolean {
   const names = process.platform === "win32" ? ["git.exe", "git.cmd", "git"] : ["git"];
+  const mode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
   for (const dir of searchPath?.split(path.delimiter) ?? []) {
+    if (!dir) continue;
     for (const c of names) {
       try {
-        await access(path.join(dir, c), constants.X_OK);
-        return dir;
+        accessSync(path.join(dir, c), mode);
+        return true;
       } catch {}
     }
   }
-  throw new Error("git missing");
+  return false;
+}
+
+const hasGitBinary = hasGitOnPath(process.env.PATH ?? process.env.Path ?? process.env.path);
+
+async function withNoGitPath<T>(fn: () => Promise<T>): Promise<T> {
+  const pathKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === "path");
+  const keys = [...new Set(["PATH", ...pathKeys])];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of pathKeys) delete process.env[k];
+  process.env.PATH = "";
+  try {
+    return await fn();
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+  }
 }
 
 async function withFakeBootstrapEnv(
@@ -58,7 +78,6 @@ async function withFakeBootstrapEnv(
   const claudeHome = path.join(root, ".claude");
   await mkdir(bin, { recursive: true });
   const pathKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === "path");
-  const runtimePath = process.env.PATH ?? process.env.Path ?? process.env.path;
   const keys = [
     ...new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE", ...pathKeys]),
   ];
@@ -67,7 +86,7 @@ async function withFakeBootstrapEnv(
   process.env.CLAUDE_CONFIG_DIR = claudeHome;
   process.env.CODEX_HOME = codexStateDirectory;
   process.env.HOME = home;
-  process.env.PATH = [bin, await gitDirOnPath(runtimePath)].join(path.delimiter);
+  process.env.PATH = bin;
   delete process.env.USERPROFILE;
   try {
     await fn({ bin, claudeHome, codexHome, codexStateDirectory });
@@ -250,16 +269,10 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
     try {
       const root = await makeTempDir("okfh-doc-");
       const ws = path.join(root, "ai research $draft's");
-      const origPath = process.env.PATH;
-      if (env.paths.runtimePath === undefined) delete process.env.PATH;
-      else process.env.PATH = env.paths.runtimePath;
-      try {
-        const initRes = await okfh("init", ws, "--name", "AI Research", "--agents", "all");
-        expect(initRes.exitCode).toBe(0);
-      } finally {
-        if (origPath === undefined) delete process.env.PATH;
-        else process.env.PATH = origPath;
-      }
+      const initRes = await okfh("init", ws, "--name", "AI Research", "--agents", "all");
+      expect(initRes.exitCode).toBe(0);
+      await expect(stat(path.join(ws, ".okfh/recovery/ledger.jsonl"))).resolves.toBeDefined();
+      await expect(stat(path.join(ws, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
       await mkdir(env.paths.codexStateDirectory, { recursive: true });
       await mkdir(env.paths.claudeHome, { recursive: true });
       await okfh("bootstrap", "install", "--agents", "all");
@@ -271,10 +284,27 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       expect(passRes.result.data.summary.fail).toBe(0);
       expect(passRes.result.data.checks).toEqual(
         expect.arrayContaining([
+          expect.objectContaining({ id: "runtime-recovery", status: "pass" }),
           expect.objectContaining({ id: "workspace-runtime-pin", status: "pass" }),
           expect.objectContaining({ id: "global-bootstrap-codex", status: "pass" }),
           expect.objectContaining({ id: "workspace-adapter-codex", status: "pass" }),
         ]),
+      );
+      const recoveryCheck = passRes.result.data.checks.find(
+        (c: { id: string }) => c.id === "runtime-recovery",
+      );
+      expect(JSON.stringify(recoveryCheck)).not.toMatch(NO_SUBSTRATE_WORDS);
+
+      const noGitDoc = await runDoctor({
+        startDir: root,
+        env: { PATH: "" },
+        runExecutable: async () => {
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+      });
+      expect(noGitDoc.ok).toBe(true);
+      expect(noGitDoc.checks).toContainEqual(
+        expect.objectContaining({ id: "runtime-recovery", status: "pass" }),
       );
 
       await removeRuntimePin(ws);
@@ -480,101 +510,221 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
     }
   });
 
-  it("drives history, checkpoint, legacy adoption, and restore without leaking git vocabulary", {
+  it("drives history, checkpoint, legacy adoption, and restore without git or git vocabulary", {
     timeout: 30_000,
   }, async () => {
-    const [
-      { root, workspace },
-      { workspace: bareLegacy },
-      { workspace: emptyGitLegacy },
-      { workspace: eWs, llmWikiInput, llmWiki },
-    ] = await Promise.all([
-      initWs(),
-      initWs("none", "bare-legacy"),
-      initWs("none", "empty-git"),
-      makeTempDir("okfh-rec-").then(seedPublicEvolutionWorkspace),
-    ]);
-    const initHist = await okfh("history", "--workspace", workspace);
-    expect(initHist.result.data.completions).toEqual([]);
-    expect(JSON.stringify(initHist.result)).not.toMatch(NO_SUBSTRATE_WORDS);
+    await withNoGitPath(async () => {
+      const [
+        { root, workspace },
+        { workspace: bareLegacy },
+        { workspace: emptyDirLegacy },
+        { workspace: eWs, llmWikiInput, llmWiki },
+      ] = await Promise.all([
+        initWs(),
+        initWs("none", "bare-legacy"),
+        initWs("none", "empty-dir-legacy"),
+        makeTempDir("okfh-rec-").then(seedPublicEvolutionWorkspace),
+      ]);
 
-    const notWs = path.join(root, "not-ws");
-    await mkdir(notWs);
-    expect((await okfh("history", "--workspace", notWs)).error.error.code).toBe("CONFIG_INVALID");
-    expect(
-      (await okfh("checkpoint", "--judgment", "x", "--workspace", notWs)).error.error.code,
-    ).toBe("CONFIG_INVALID");
-    expect(
-      (await okfh("checkpoint", "--judgment", "   ", "--workspace", workspace)).error.error.code,
-    ).toBe("JUDGMENT_REQUIRED");
-    expect(
-      (await okfh("restore", "completion_missing", "--workspace", workspace)).error.error.code,
-    ).toBe("COMPLETION_NOT_FOUND");
+      await expect(
+        stat(path.join(workspace, ".okfh/recovery/ledger.jsonl")),
+      ).resolves.toBeDefined();
+      await expect(stat(path.join(workspace, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
 
-    await Promise.all([
-      rm(path.join(bareLegacy, ".git"), { recursive: true, force: true }),
-      rm(path.join(emptyGitLegacy, ".git"), { recursive: true, force: true }).then(() =>
-        execFileAsync("git", ["init", "--quiet"], { cwd: emptyGitLegacy }),
-      ),
-    ]);
-    await Promise.all(
-      [bareLegacy, emptyGitLegacy].map(async (lw) => {
-        const cp = await okfh("checkpoint", "--judgment", "Adopted.", "--workspace", lw);
-        expect(cp.exitCode).toBe(0);
-        expect((await okfh("history", "--workspace", lw)).result.data.completions).toEqual([
-          cp.result.data.completion,
-        ]);
-      }),
-    );
+      const initHist = await okfh("history", "--workspace", workspace);
+      expect(initHist.result.data.completions).toEqual([]);
+      expect(JSON.stringify(initHist.result)).not.toMatch(NO_SUBSTRATE_WORDS);
 
-    const topic = path.join(eWs, "wiki/topics/compounding-knowledge.md");
-    const hallucinated = path.join(eWs, "wiki/topics/hallucinated.md");
-    const outputs: string[] = [];
-    const recCmd = async (...args: string[]) => {
-      const res = await okfh(...args);
-      outputs.push(res.stdout, res.stderr);
-      return res;
-    };
+      const notWs = path.join(root, "not-ws");
+      await mkdir(notWs);
+      expect((await okfh("history", "--workspace", notWs)).error.error.code).toBe("CONFIG_INVALID");
+      expect(
+        (await okfh("checkpoint", "--judgment", "x", "--workspace", notWs)).error.error.code,
+      ).toBe("CONFIG_INVALID");
+      expect(
+        (await okfh("checkpoint", "--judgment", "   ", "--workspace", workspace)).error.error.code,
+      ).toBe("JUDGMENT_REQUIRED");
+      expect(
+        (await okfh("restore", "completion_missing", "--workspace", workspace)).error.error.code,
+      ).toBe("COMPLETION_NOT_FOUND");
 
-    const c1 = await recCmd("checkpoint", "--judgment", "Initial cycle.", "--workspace", eWs);
-    expect(Object.keys(c1.result.data.completion).sort()).toEqual(["id", "judgment"]);
+      await Promise.all([
+        rm(path.join(bareLegacy, ".okfh/recovery"), { recursive: true, force: true }),
+        rm(path.join(emptyDirLegacy, ".okfh/recovery"), { recursive: true, force: true }).then(() =>
+          mkdir(path.join(emptyDirLegacy, ".git"), { recursive: true }),
+        ),
+      ]);
+      const adopted = await okfh("checkpoint", "--judgment", "Adopted.", "--workspace", bareLegacy);
+      expect(adopted.exitCode).toBe(0);
+      expect((await okfh("history", "--workspace", bareLegacy)).result.data.completions).toEqual([
+        adopted.result.data.completion,
+      ]);
+      await expect(
+        stat(path.join(bareLegacy, ".okfh/recovery/ledger.jsonl")),
+      ).resolves.toBeDefined();
+      await expect(stat(path.join(bareLegacy, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
 
-    await writeFile(llmWikiInput, llmWikiV2);
-    const rev = await addSource(eWs, llmWikiInput);
-    const v2Text = compoundingKnowledgeTopic("Updated v2 synthesis.");
-    await writeFile(topic, v2Text);
-    await okfh(
-      "source",
-      "reconcile",
-      llmWiki.id,
-      rev.id,
-      "--note",
-      "Reconciled.",
-      "--workspace",
-      eWs,
-    );
-    const c2 = await recCmd("checkpoint", "--judgment", "Folded revision.", "--workspace", eWs);
+      const adoptedEmptyDir = await okfh(
+        "checkpoint",
+        "--judgment",
+        "Adopted empty dir.",
+        "--workspace",
+        emptyDirLegacy,
+      );
+      expect(adoptedEmptyDir.exitCode).toBe(0);
+      expect(adoptedEmptyDir.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      await expect(
+        stat(path.join(emptyDirLegacy, ".okfh/recovery/ledger.jsonl")),
+      ).resolves.toBeDefined();
+      expect(
+        (await okfh("history", "--workspace", emptyDirLegacy)).result.data.completions,
+      ).toEqual([adoptedEmptyDir.result.data.completion]);
 
-    await writeFile(topic, compoundingKnowledgeTopic("Dirty edit."));
-    const dirtyRestore = await recCmd("restore", c1.result.data.completion.id, "--workspace", eWs);
-    expect(dirtyRestore.error.error.code).toBe("WORKSPACE_NOT_SEALED");
+      const topic = path.join(eWs, "wiki/topics/compounding-knowledge.md");
+      const hallucinated = path.join(eWs, "wiki/topics/hallucinated.md");
+      const outputs: string[] = [];
+      const recCmd = async (...args: string[]) => {
+        const res = await okfh(...args);
+        outputs.push(res.stdout, res.stderr);
+        return res;
+      };
 
-    await writeFile(hallucinated, "---\ntype: Topic\ntitle: Bad\n---\n# Bad\n");
-    const c3 = await recCmd("checkpoint", "--judgment", "Bad rewrite.", "--workspace", eWs);
+      const c1 = await recCmd("checkpoint", "--judgment", "Initial cycle.", "--workspace", eWs);
+      expect(Object.keys(c1.result.data.completion).sort()).toEqual(["id", "judgment"]);
 
-    const back = await recCmd("restore", c2.result.data.completion.id, "--workspace", eWs);
-    expect(back.exitCode).toBe(0);
-    expect(await readFile(topic, "utf8")).toBe(v2Text);
-    await expect(stat(hallucinated)).rejects.toMatchObject({ code: "ENOENT" });
-    expect((await recCmd("history", "--workspace", eWs)).result.data.completions).toEqual([
-      c3.result.data.completion,
-      c2.result.data.completion,
-      c1.result.data.completion,
-    ]);
+      await writeFile(llmWikiInput, llmWikiV2);
+      const rev = await addSource(eWs, llmWikiInput);
+      const v2Text = compoundingKnowledgeTopic("Updated v2 synthesis.");
+      await writeFile(topic, v2Text);
+      await okfh(
+        "source",
+        "reconcile",
+        llmWiki.id,
+        rev.id,
+        "--note",
+        "Reconciled.",
+        "--workspace",
+        eWs,
+      );
+      const c2 = await recCmd("checkpoint", "--judgment", "Folded revision.", "--workspace", eWs);
 
-    const forward = await recCmd("restore", c3.result.data.completion.id, "--workspace", eWs);
-    expect(forward.exitCode).toBe(0);
-    await expect(stat(hallucinated)).resolves.toBeDefined();
-    expect(outputs.join("")).not.toMatch(NO_SUBSTRATE_WORDS);
+      await writeFile(topic, compoundingKnowledgeTopic("Dirty edit."));
+      const dirtyRestore = await recCmd(
+        "restore",
+        c1.result.data.completion.id,
+        "--workspace",
+        eWs,
+      );
+      expect(dirtyRestore.error.error.code).toBe("WORKSPACE_NOT_SEALED");
+
+      await writeFile(hallucinated, "---\ntype: Topic\ntitle: Bad\n---\n# Bad\n");
+      const c3 = await recCmd("checkpoint", "--judgment", "Bad rewrite.", "--workspace", eWs);
+
+      const back = await recCmd("restore", c2.result.data.completion.id, "--workspace", eWs);
+      expect(back.exitCode).toBe(0);
+      expect(await readFile(topic, "utf8")).toBe(v2Text);
+      await expect(stat(hallucinated)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await recCmd("history", "--workspace", eWs)).result.data.completions).toEqual([
+        c3.result.data.completion,
+        c2.result.data.completion,
+        c1.result.data.completion,
+      ]);
+
+      const forward = await recCmd("restore", c3.result.data.completion.id, "--workspace", eWs);
+      expect(forward.exitCode).toBe(0);
+      await expect(stat(hallucinated)).resolves.toBeDefined();
+      expect(outputs.join("")).not.toMatch(NO_SUBSTRATE_WORDS);
+    });
   });
+
+  it.runIf(hasGitBinary)(
+    "preserves legacy .git workspace compatibility and empty .git adoption for history, checkpoint, and restore",
+    { timeout: 30_000 },
+    async () => {
+      const [{ workspace: legacyWs }, { workspace: emptyLegacyWs }] = await Promise.all([
+        initWs("none", "legacy-compat-cli"),
+        initWs("none", "legacy-empty-cli"),
+      ]);
+      await Promise.all([
+        rm(path.join(legacyWs, ".okfh/recovery"), { recursive: true, force: true }),
+        rm(path.join(emptyLegacyWs, ".okfh/recovery"), { recursive: true, force: true }),
+      ]);
+
+      const gitEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+      };
+      const git = (...args: string[]) => execFileAsync("git", args, { cwd: legacyWs, env: gitEnv });
+      const commitArgs = [
+        "-c",
+        "user.name=OKF Harness",
+        "-c",
+        "user.email=workspace@okf-harness.local",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "--quiet",
+        "--no-verify",
+      ];
+
+      await git("init", "--quiet");
+      await git("add", "--all");
+      await git(...commitArgs, "-m", "OKF Harness workspace initialized");
+
+      const topicPath = path.join(legacyWs, "wiki/topics/legacy.md");
+      await mkdir(path.dirname(topicPath), { recursive: true });
+      await writeFile(topicPath, "---\ntype: Topic\ntitle: Legacy\n---\n# Legacy v1\n", "utf8");
+      await git("add", "--all");
+      await git(...commitArgs, "-m", "OKF Harness workspace checkpoint", "-m", "Legacy v1.");
+
+      const hist1 = await okfh("history", "--workspace", legacyWs);
+      expect(hist1.exitCode).toBe(0);
+      expect(hist1.result.data.completions).toHaveLength(1);
+      expect(hist1.result.data.completions[0].judgment).toBe("Legacy v1.");
+      expect(hist1.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+
+      await writeFile(topicPath, "---\ntype: Topic\ntitle: Legacy\n---\n# Legacy v2\n", "utf8");
+      const cp2 = await okfh("checkpoint", "--judgment", "Legacy v2.", "--workspace", legacyWs);
+      expect(cp2.exitCode).toBe(0);
+      expect(cp2.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+
+      const restore1 = await okfh(
+        "restore",
+        hist1.result.data.completions[0].id,
+        "--workspace",
+        legacyWs,
+      );
+      expect(restore1.exitCode).toBe(0);
+      expect(restore1.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(await readFile(topicPath, "utf8")).toContain("# Legacy v1");
+
+      const restore2 = await okfh(
+        "restore",
+        cp2.result.data.completion.id,
+        "--workspace",
+        legacyWs,
+      );
+      expect(restore2.exitCode).toBe(0);
+      expect(await readFile(topicPath, "utf8")).toContain("# Legacy v2");
+
+      // Empty legacy .git repository adopts built-in .okfh/recovery/ on first checkpoint
+      await execFileAsync("git", ["init", "--quiet"], { cwd: emptyLegacyWs, env: gitEnv });
+      const adoptedEmpty = await okfh(
+        "checkpoint",
+        "--judgment",
+        "Adopted empty.",
+        "--workspace",
+        emptyLegacyWs,
+      );
+      expect(adoptedEmpty.exitCode).toBe(0);
+      expect(adoptedEmpty.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      await expect(
+        stat(path.join(emptyLegacyWs, ".okfh/recovery/ledger.jsonl")),
+      ).resolves.toBeDefined();
+      expect((await okfh("history", "--workspace", emptyLegacyWs)).result.data.completions).toEqual(
+        [adoptedEmpty.result.data.completion],
+      );
+    },
+  );
 });

@@ -1,9 +1,22 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
-import { access, appendFile, lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  appendFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
 import type { WorkspaceConfig } from "./okf.js";
 import * as okf from "./okf.js";
 
@@ -734,20 +747,539 @@ const COMMIT_BASE = [
   "--no-verify",
 ];
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
+
+const RECOVERY_DIR_REL = ".okfh/recovery";
+const RECOVERY_OBJECTS_REL = ".okfh/recovery/objects";
+const RECOVERY_LEDGER_REL = ".okfh/recovery/ledger.jsonl";
+const RECOVERY_LOCK_REL = ".okfh/recovery/lock";
+const RECOVERY_LOCK_EVICT_REL = ".okfh/recovery/lock.evict";
+const RECOVERY_LOCK_TIMEOUT_MS = 15_000;
+const RECOVERY_LOCK_STALE_MS = 30_000;
+const RECOVERY_LOCK_DEAD_PID_GRACE_MS = 500;
+const SUBSTRATE_WORD_RE = /git|commit|hash|branch/i;
+const IO_BATCH_SIZE = 16;
+
+const createNullMap = <V>(): Record<string, V> => Object.create(null) as Record<string, V>;
+
 type RecoveryAction = "initialize" | "read" | "write";
+type RecoveryBackend = "native" | "legacy-git" | "none";
+type RecoverySnapshotFile = { sha256: string; size: number };
+type RecoveryLedgerKind = "baseline" | "checkpoint" | "restore";
+type RecoveryLedgerEntry = {
+  id: string;
+  kind: RecoveryLedgerKind;
+  created_at: string;
+  judgment?: string;
+  restored_from?: string;
+  files: Record<string, RecoverySnapshotFile>;
+};
+
 const FAILURES: Record<RecoveryAction, [string, string]> = {
   initialize: ["Workspace recovery could not be initialized.", "RECOVERY_INIT_FAILED"],
   read: ["Workspace recovery could not be read.", "RECOVERY_READ_FAILED"],
   write: ["Workspace recovery could not be completed.", "RECOVERY_WRITE_FAILED"],
 };
 
+function wrapRecoveryError(error: unknown, action: RecoveryAction): never {
+  if (
+    error instanceof RecoveryError ||
+    error instanceof okf.WorkspacePathError ||
+    error instanceof okf.WorkspaceConfigError
+  ) {
+    throw error;
+  }
+  throw recErr(FAILURES[action][1], FAILURES[action][0]);
+}
+
+function nextCompletionId(): string {
+  for (;;) {
+    const token = randomBytes(16).toString("base64url");
+    if (!SUBSTRATE_WORD_RE.test(token)) return `${COMPLETION_PREFIX}${token}`;
+  }
+}
+
+function extraExcludedPaths(config: WorkspaceConfig): ReadonlySet<string> {
+  const manifestLock = path.posix.join(
+    path.posix.dirname(config.paths.manifest),
+    "source-add.lock",
+  );
+  return new Set([manifestLock]);
+}
+
+function isRecoveryExcludedPath(relPosix: string, extraExcluded?: ReadonlySet<string>): boolean {
+  if (
+    relPosix === ".git" ||
+    relPosix.startsWith(".git/") ||
+    relPosix === RECOVERY_DIR_REL ||
+    relPosix.startsWith(`${RECOVERY_DIR_REL}/`) ||
+    relPosix === ".okfh/cache" ||
+    relPosix.startsWith(".okfh/cache/") ||
+    relPosix === ".okfh/reports" ||
+    relPosix.startsWith(".okfh/reports/") ||
+    relPosix === ".okfh/source-add.lock" ||
+    relPosix === ".okfh/backlinks.json"
+  ) {
+    return true;
+  }
+  if (extraExcluded?.has(relPosix)) return true;
+  return path.posix.basename(relPosix) === ".DS_Store";
+}
+
+function isExcludedDirPrefix(relPosix: string, extraExcluded?: ReadonlySet<string>): boolean {
+  if (relPosix === ".okfh") return true;
+  if (extraExcluded) {
+    const prefix = `${relPosix}/`;
+    for (const ex of extraExcluded) {
+      if (ex.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+function isSafeSnapshotRelPath(relPosix: string): boolean {
+  return (
+    relPosix.length > 0 &&
+    !relPosix.startsWith("/") &&
+    !relPosix.includes("\\") &&
+    !relPosix.includes("\0") &&
+    relPosix.split("/").every((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+  );
+}
+
+async function safeResolveNoSymlinkPath(
+  workspaceRoot: string,
+  relPosix: string,
+): Promise<okf.WorkspacePathResolution> {
+  if (!isSafeSnapshotRelPath(relPosix)) {
+    throw new okf.WorkspacePathError(
+      `Path resolves outside workspace: ${relPosix}`,
+      workspaceRoot,
+      relPosix,
+    );
+  }
+  const res = await okf.safeResolveWorkspacePath(workspaceRoot, relPosix);
+  const expectedAbs = path.join(res.workspaceRoot, ...relPosix.split("/"));
+  if (res.absolutePath !== expectedAbs) {
+    throw new okf.WorkspacePathError(
+      `Path resolves outside workspace: ${relPosix}`,
+      res.workspaceRoot,
+      relPosix,
+    );
+  }
+  return res;
+}
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return okf.errorCode(e) === "ESRCH";
+  }
+}
+
+const delayMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withRecoveryLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
+  const dirRes = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_DIR_REL);
+  await mkdir(dirRes.absolutePath, { recursive: true });
+  const lockRes = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_LOCK_REL);
+  const lockAbs = lockRes.absolutePath;
+  const token = randomBytes(12).toString("hex");
+  const payload = `${JSON.stringify({ pid: process.pid, token, created_at: new Date().toISOString() })}\n`;
+  const deadline = Date.now() + RECOVERY_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await writeFile(lockAbs, payload, { encoding: "utf8", flag: "wx" });
+      acquired = true;
+      break;
+    } catch (e) {
+      if (okf.errorCode(e) !== "EEXIST") throw e;
+      const cleared = await tryClearStaleRecoveryLock(workspaceRoot, lockAbs);
+      if (cleared) continue;
+      if (Date.now() >= deadline) {
+        throw recErr(
+          "RECOVERY_WRITE_FAILED",
+          "Another workspace recovery operation is already running.",
+        );
+      }
+      const waitMs = Math.min(50, 10 + attempt * 5) + Math.floor(Math.random() * 10);
+      await delayMs(waitMs);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      const current = await readFile(lockAbs, "utf8").catch(() => "");
+      if (current.includes(token)) {
+        await rm(lockAbs, { force: true }).catch(() => {});
+      }
+    }
+  }
+}
+
+async function inspectRecoveryLockStaleness(
+  lockAbs: string,
+): Promise<{ status: "missing" | "live" | "stale" }> {
+  let st: Stats;
+  try {
+    st = await lstat(lockAbs);
+  } catch (e) {
+    if (okf.errorCode(e) === "ENOENT") return { status: "missing" };
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw recErr("RECOVERY_WRITE_FAILED", "Workspace recovery could not be completed.");
+  }
+  const ageMs = Date.now() - st.mtimeMs;
+  if (ageMs >= RECOVERY_LOCK_STALE_MS) return { status: "stale" };
+  if (ageMs >= RECOVERY_LOCK_DEAD_PID_GRACE_MS) {
+    const raw = await readFile(lockAbs, "utf8").catch(() => undefined);
+    if (raw === undefined) return { status: "missing" };
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown };
+      if (typeof parsed.pid === "number" && isPidDead(parsed.pid)) return { status: "stale" };
+    } catch {
+      if (ageMs >= 5_000) return { status: "stale" };
+    }
+  }
+  return { status: "live" };
+}
+
+async function tryClearStaleRecoveryLock(workspaceRoot: string, lockAbs: string): Promise<boolean> {
+  const initial = await inspectRecoveryLockStaleness(lockAbs);
+  if (initial.status === "missing") return true;
+  if (initial.status === "live") return false;
+
+  const evictRes = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_LOCK_EVICT_REL);
+  const evictAbs = evictRes.absolutePath;
+  const evictPayload = `${JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() })}\n`;
+  try {
+    await writeFile(evictAbs, evictPayload, { encoding: "utf8", flag: "wx" });
+  } catch (e) {
+    if (okf.errorCode(e) !== "EEXIST") throw e;
+    const evictSt = await lstat(evictAbs).catch(() => undefined);
+    if (evictSt && Date.now() - evictSt.mtimeMs >= RECOVERY_LOCK_STALE_MS) {
+      await rm(evictAbs, { force: true }).catch(() => {});
+    }
+    return false;
+  }
+
+  try {
+    const rechecked = await inspectRecoveryLockStaleness(lockAbs);
+    if (rechecked.status === "missing") return true;
+    if (rechecked.status === "live") return false;
+    await rm(lockAbs, { force: true });
+    return true;
+  } finally {
+    await rm(evictAbs, { force: true }).catch(() => {});
+  }
+}
+
+async function hasNativeRecoveryLedger(workspaceRoot: string): Promise<boolean> {
+  const res = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_LEDGER_REL);
+  try {
+    const st = await lstat(res.absolutePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+    }
+    return true;
+  } catch (e) {
+    const code = okf.errorCode(e);
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    if (e instanceof RecoveryError) throw e;
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+}
+
+async function detectRecoveryBackend(workspaceRoot: string): Promise<RecoveryBackend> {
+  if (await hasNativeRecoveryLedger(workspaceRoot)) return "native";
+  if (await hasReadyLegacyGitRepo(workspaceRoot)) return "legacy-git";
+  return "none";
+}
+
+function objectRelPath(sha256: string): string {
+  return `${RECOVERY_OBJECTS_REL}/${sha256.slice(0, 2)}/${sha256}.gz`;
+}
+
+async function writeRecoveryObject(
+  workspaceRoot: string,
+  sha256: string,
+  rawBytes: Buffer,
+): Promise<void> {
+  if (!SHA256_RE.test(sha256)) {
+    throw recErr("RECOVERY_WRITE_FAILED", "Workspace recovery could not be completed.");
+  }
+  const objRes = await safeResolveNoSymlinkPath(workspaceRoot, objectRelPath(sha256));
+  try {
+    const st = await lstat(objRes.absolutePath);
+    if (st.isFile() && !st.isSymbolicLink()) return;
+    throw recErr("RECOVERY_WRITE_FAILED", "Workspace recovery could not be completed.");
+  } catch (e) {
+    if (okf.errorCode(e) !== "ENOENT") throw e;
+  }
+  await mkdir(path.dirname(objRes.absolutePath), { recursive: true });
+  const compressed = await gzipAsync(rawBytes);
+  const tmpPath = `${objRes.absolutePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, compressed, { flag: "wx" });
+    await rename(tmpPath, objRes.absolutePath);
+  } catch (e) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    const code = okf.errorCode(e);
+    if (code === "EEXIST" || code === "EPERM" || code === "EACCES") {
+      const existing = await lstat(objRes.absolutePath).catch(() => undefined);
+      if (existing?.isFile() && !existing.isSymbolicLink()) return;
+    }
+    throw e;
+  }
+}
+
+async function readRecoveryObject(
+  workspaceRoot: string,
+  expected: RecoverySnapshotFile,
+): Promise<Buffer> {
+  if (!SHA256_RE.test(expected.sha256)) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  const objRes = await safeResolveNoSymlinkPath(workspaceRoot, objectRelPath(expected.sha256));
+  const st = await lstat(objRes.absolutePath).catch(() => undefined);
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  const raw = await gunzipAsync(await readFile(objRes.absolutePath)).catch(() => {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  });
+  const actualSha = createHash("sha256").update(raw).digest("hex");
+  if (actualSha !== expected.sha256 || raw.byteLength !== expected.size) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  return raw;
+}
+
+async function runBatched<T>(
+  items: readonly T[],
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += IO_BATCH_SIZE) {
+    await Promise.all(items.slice(i, i + IO_BATCH_SIZE).map(worker));
+  }
+}
+
+async function scanWorkspaceForRecovery(
+  workspaceRoot: string,
+  extraExcluded: ReadonlySet<string>,
+  persistObjects: boolean,
+): Promise<{ resolvedRoot: string; files: Record<string, RecoverySnapshotFile> }> {
+  const rootRes = await okf.safeResolveWorkspacePath(workspaceRoot, ".");
+  const resolvedRoot = rootRes.workspaceRoot;
+  const collectedPaths: string[] = [];
+  const dirs: string[] = [""];
+
+  while (dirs.length > 0) {
+    const dirRel = dirs.pop() as string;
+    const dirAbs =
+      dirRel === ""
+        ? resolvedRoot
+        : (await safeResolveNoSymlinkPath(resolvedRoot, dirRel)).absolutePath;
+    const entries = (await readdir(dirAbs, { withFileTypes: true })).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      const relPosix = dirRel === "" ? entry.name : `${dirRel}/${entry.name}`;
+      if (isRecoveryExcludedPath(relPosix, extraExcluded)) continue;
+      if (entry.isSymbolicLink()) {
+        // Trigger I1 PATH_OUTSIDE_WORKSPACE for external, broken, or looping symlinks.
+        await okf.safeResolveWorkspacePath(resolvedRoot, relPosix);
+        throw recErr("RECOVERY_READ_FAILED", "Workspace recovery does not support symbolic links.");
+      }
+      if (entry.isDirectory()) {
+        dirs.push(relPosix);
+        continue;
+      }
+      if (entry.isFile()) {
+        collectedPaths.push(relPosix);
+        continue;
+      }
+      throw recErr("RECOVERY_READ_FAILED", "Workspace recovery encountered an unsupported entry.");
+    }
+  }
+
+  collectedPaths.sort((a, b) => a.localeCompare(b));
+  const unsorted = new Map<string, RecoverySnapshotFile>();
+  const pendingObjects = new Map<string, Buffer>();
+  await runBatched(collectedPaths, async (relPosix) => {
+    const fileRes = await safeResolveNoSymlinkPath(resolvedRoot, relPosix);
+    const bytes = await readFile(fileRes.absolutePath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    unsorted.set(relPosix, { sha256, size: bytes.byteLength });
+    if (persistObjects && !pendingObjects.has(sha256)) {
+      pendingObjects.set(sha256, bytes);
+    }
+  });
+  if (persistObjects && pendingObjects.size > 0) {
+    await runBatched([...pendingObjects.entries()], async ([sha256, bytes]) => {
+      await writeRecoveryObject(resolvedRoot, sha256, bytes);
+    });
+  }
+
+  const files = createNullMap<RecoverySnapshotFile>();
+  for (const relPosix of collectedPaths) {
+    const meta = unsorted.get(relPosix);
+    if (meta) files[relPosix] = meta;
+  }
+  return { resolvedRoot, files };
+}
+
+function parseRecoveryLedgerEntry(value: unknown, workspaceRoot: string): RecoveryLedgerEntry {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  const row = value as Record<string, unknown>;
+  if (
+    typeof row.id !== "string" ||
+    !row.id.startsWith(COMPLETION_PREFIX) ||
+    row.id.length <= COMPLETION_PREFIX.length
+  ) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (row.kind !== "baseline" && row.kind !== "checkpoint" && row.kind !== "restore") {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (typeof row.created_at !== "string" || row.created_at.trim().length === 0) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (
+    row.kind === "checkpoint" &&
+    (typeof row.judgment !== "string" || row.judgment.trim().length === 0)
+  ) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (row.judgment !== undefined && typeof row.judgment !== "string") {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (row.restored_from !== undefined && typeof row.restored_from !== "string") {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (typeof row.files !== "object" || row.files === null || Array.isArray(row.files)) {
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  const files = createNullMap<RecoverySnapshotFile>();
+  for (const [k, v] of Object.entries(row.files as Record<string, unknown>)) {
+    if (!isSafeSnapshotRelPath(k)) {
+      throw new okf.WorkspacePathError(`Path resolves outside workspace: ${k}`, workspaceRoot, k);
+    }
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+    }
+    const meta = v as Record<string, unknown>;
+    if (
+      typeof meta.sha256 !== "string" ||
+      !SHA256_RE.test(meta.sha256) ||
+      typeof meta.size !== "number" ||
+      !Number.isInteger(meta.size) ||
+      meta.size < 0
+    ) {
+      throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+    }
+    files[k] = { sha256: meta.sha256, size: meta.size };
+  }
+  return {
+    id: row.id,
+    kind: row.kind,
+    created_at: row.created_at,
+    ...(row.judgment === undefined ? {} : { judgment: row.judgment }),
+    ...(row.restored_from === undefined ? {} : { restored_from: row.restored_from }),
+    files,
+  };
+}
+
+async function readNativeRecoveryLedger(workspaceRoot: string): Promise<RecoveryLedgerEntry[]> {
+  const res = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_LEDGER_REL);
+  const rows = await readJsonlRows(res.absolutePath);
+  const entries: RecoveryLedgerEntry[] = [];
+  for (const row of rows) {
+    if (!row.ok) throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+    entries.push(parseRecoveryLedgerEntry(row.value, res.workspaceRoot));
+  }
+  return entries;
+}
+
+async function appendNativeRecoveryLedger(
+  workspaceRoot: string,
+  entries: RecoveryLedgerEntry | readonly RecoveryLedgerEntry[],
+): Promise<void> {
+  const res = await safeResolveNoSymlinkPath(workspaceRoot, RECOVERY_LEDGER_REL);
+  await mkdir(path.dirname(res.absolutePath), { recursive: true });
+  const list = Array.isArray(entries) ? entries : [entries];
+  const chunk = `${list.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  await appendFile(res.absolutePath, chunk, "utf8");
+}
+
+function snapshotsEqual(
+  a: Record<string, RecoverySnapshotFile>,
+  b: Record<string, RecoverySnapshotFile>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(b, key)) return false;
+    const av = a[key];
+    const bv = b[key];
+    if (!av || !bv || av.sha256 !== bv.sha256 || av.size !== bv.size) return false;
+  }
+  return true;
+}
+
+async function pruneEmptyParentDirs(
+  resolvedRoot: string,
+  relPosixFile: string,
+  extraExcluded: ReadonlySet<string>,
+): Promise<void> {
+  let dirRel = path.posix.dirname(relPosixFile);
+  while (dirRel !== "." && dirRel !== "" && dirRel !== "/") {
+    if (isRecoveryExcludedPath(dirRel, extraExcluded)) break;
+    const dirRes = await safeResolveNoSymlinkPath(resolvedRoot, dirRel);
+    try {
+      await rmdir(dirRes.absolutePath);
+    } catch (e) {
+      const code = okf.errorCode(e);
+      if (code === "ENOTEMPTY" || code === "EEXIST" || code === "ENOENT") break;
+      throw e;
+    }
+    dirRel = path.posix.dirname(dirRel);
+  }
+}
+
 export async function initializeRecovery(workspaceRootInput: string): Promise<void> {
   const workspaceRoot = path.resolve(workspaceRootInput);
   const config = await okf.loadWorkspaceConfig(workspaceRoot);
-  const env = recoveryEnv(config.workspace.created_at);
-  await runGit(workspaceRoot, ["init", "--quiet"], "initialize", env);
-  await runGit(workspaceRoot, ["add", "--all"], "initialize", env);
-  await runGit(workspaceRoot, [...COMMIT_BASE, "-m", INITIAL_SUBJECT], "initialize", env);
+  try {
+    const backend = await detectRecoveryBackend(workspaceRoot);
+    if (backend === "native" || backend === "legacy-git") return;
+    const excluded = extraExcludedPaths(config);
+    await withRecoveryLock(workspaceRoot, async () => {
+      if (await hasNativeRecoveryLedger(workspaceRoot)) return;
+      const { files } = await scanWorkspaceForRecovery(workspaceRoot, excluded, true);
+      const entry: RecoveryLedgerEntry = {
+        id: nextCompletionId(),
+        kind: "baseline",
+        created_at: config.workspace.created_at || new Date().toISOString(),
+        files,
+      };
+      await appendNativeRecoveryLedger(workspaceRoot, entry);
+    });
+  } catch (e) {
+    wrapRecoveryError(e, "initialize");
+  }
 }
 
 export async function createCheckpoint(
@@ -758,17 +1290,40 @@ export async function createCheckpoint(
   if (trimmed.length === 0)
     throw recErr("JUDGMENT_REQUIRED", "A judgment is required to create a checkpoint.");
   const workspaceRoot = path.resolve(workspaceRootInput);
-  await okf.loadWorkspaceConfig(workspaceRoot);
-  if (!(await hasReadyRepo(workspaceRoot))) await initializeRecovery(workspaceRoot);
-  await runGit(workspaceRoot, ["add", "--all"], "write");
-  await runGit(
-    workspaceRoot,
-    [...COMMIT_BASE, "--allow-empty", "-m", CHECKPOINT_SUBJECT, "-m", trimmed],
-    "write",
-  );
-  const [completion] = await listCompletions(workspaceRoot);
-  if (!completion) throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
-  return completion;
+  const config = await okf.loadWorkspaceConfig(workspaceRoot);
+  try {
+    const backend = await detectRecoveryBackend(workspaceRoot);
+    if (backend === "legacy-git") {
+      return await createLegacyGitCheckpoint(workspaceRoot, trimmed);
+    }
+    const excluded = extraExcludedPaths(config);
+    return await withRecoveryLock(workspaceRoot, async () => {
+      const hasLedger = await hasNativeRecoveryLedger(workspaceRoot);
+      const { files } = await scanWorkspaceForRecovery(workspaceRoot, excluded, true);
+      const nowIso = new Date().toISOString();
+      const checkpoint: RecoveryLedgerEntry = {
+        id: nextCompletionId(),
+        kind: "checkpoint",
+        created_at: nowIso,
+        judgment: trimmed,
+        files,
+      };
+      if (!hasLedger) {
+        const baseline: RecoveryLedgerEntry = {
+          id: nextCompletionId(),
+          kind: "baseline",
+          created_at: config.workspace.created_at || nowIso,
+          files,
+        };
+        await appendNativeRecoveryLedger(workspaceRoot, [baseline, checkpoint]);
+      } else {
+        await appendNativeRecoveryLedger(workspaceRoot, checkpoint);
+      }
+      return { id: checkpoint.id, judgment: trimmed };
+    });
+  } catch (e) {
+    wrapRecoveryError(e, "write");
+  }
 }
 
 export async function restoreCompletion(
@@ -776,8 +1331,185 @@ export async function restoreCompletion(
   completionId: string,
 ): Promise<Completion> {
   const workspaceRoot = path.resolve(workspaceRootInput);
+  const config = await okf.loadWorkspaceConfig(workspaceRoot);
+  try {
+    const backend = await detectRecoveryBackend(workspaceRoot);
+    if (backend === "none") {
+      throw recErr("COMPLETION_NOT_FOUND", "The completion could not be found.");
+    }
+    if (backend === "legacy-git") {
+      return await restoreLegacyGitCompletion(workspaceRoot, completionId);
+    }
+    const excluded = extraExcludedPaths(config);
+    return await withRecoveryLock(workspaceRoot, async () => {
+      const entries = await readNativeRecoveryLedger(workspaceRoot);
+      const target = entries.find((e) => e.kind === "checkpoint" && e.id === completionId);
+      if (!target) throw recErr("COMPLETION_NOT_FOUND", "The completion could not be found.");
+      const latest = entries.at(-1);
+      if (!latest) throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+
+      const { resolvedRoot, files: currentFiles } = await scanWorkspaceForRecovery(
+        workspaceRoot,
+        excluded,
+        false,
+      );
+      if (!snapshotsEqual(currentFiles, latest.files)) {
+        throw recErr(
+          "WORKSPACE_NOT_SEALED",
+          "The workspace has changes that are not part of a completion yet.",
+        );
+      }
+
+      const toDeleteSet = new Set<string>();
+      const toDelete: Array<{ relPosix: string; absPath: string }> = [];
+      for (const relPosix of Object.keys(currentFiles)) {
+        if (Object.hasOwn(target.files, relPosix)) continue;
+        if (isRecoveryExcludedPath(relPosix, excluded)) continue;
+        const delRes = await safeResolveNoSymlinkPath(resolvedRoot, relPosix);
+        toDeleteSet.add(relPosix);
+        toDelete.push({ relPosix, absPath: delRes.absolutePath });
+      }
+
+      const targetKeys = new Set(Object.keys(target.files));
+      for (const relPosix of targetKeys) {
+        if (
+          !isSafeSnapshotRelPath(relPosix) ||
+          isRecoveryExcludedPath(relPosix, excluded) ||
+          isExcludedDirPrefix(relPosix, excluded)
+        ) {
+          throw new okf.WorkspacePathError(
+            `Path resolves outside workspace: ${relPosix}`,
+            resolvedRoot,
+            relPosix,
+          );
+        }
+      }
+      for (const relPosix of targetKeys) {
+        let ancestor = path.posix.dirname(relPosix);
+        while (ancestor !== "." && ancestor !== "" && ancestor !== "/") {
+          if (targetKeys.has(ancestor)) {
+            throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+          }
+          ancestor = path.posix.dirname(ancestor);
+        }
+      }
+
+      const hasDeletedFileAncestor = (relPosix: string): boolean => {
+        let cur = path.posix.dirname(relPosix);
+        while (cur !== "." && cur !== "" && cur !== "/") {
+          if (toDeleteSet.has(cur)) return true;
+          cur = path.posix.dirname(cur);
+        }
+        return false;
+      };
+
+      // Validate every target path under I1, inspect obstructing dirs, and preload/verify all objects before mutating disk.
+      const toWrite: Array<{ relPosix: string; bytes: Buffer }> = [];
+      const obstructingDsStores: string[] = [];
+      const obstructingDirsBottomUp: string[] = [];
+
+      for (const [relPosix, meta] of Object.entries(target.files)) {
+        if (!hasDeletedFileAncestor(relPosix)) {
+          const targetRes = await safeResolveNoSymlinkPath(resolvedRoot, relPosix);
+          const targetSt = await lstat(targetRes.absolutePath).catch((e) =>
+            okf.errorCode(e) === "ENOENT" ? undefined : Promise.reject(e),
+          );
+          if (targetSt?.isDirectory()) {
+            const inspected = await inspectObstructingDirForRestore(
+              resolvedRoot,
+              relPosix,
+              toDeleteSet,
+              excluded,
+            );
+            obstructingDsStores.push(...inspected.dsStorePaths);
+            obstructingDirsBottomUp.push(...inspected.dirsBottomUp);
+          }
+        }
+        const curMeta = Object.hasOwn(currentFiles, relPosix) ? currentFiles[relPosix] : undefined;
+        if (curMeta && curMeta.sha256 === meta.sha256 && curMeta.size === meta.size) continue;
+        const bytes = await readRecoveryObject(resolvedRoot, meta);
+        toWrite.push({ relPosix, bytes });
+      }
+
+      // Apply deletions, remove obstructing dirs/empty subdirs/.DS_Store, and prune newly empty parents before writing.
+      for (const item of toDelete) {
+        await rm(item.absPath, { force: true });
+        await pruneEmptyParentDirs(resolvedRoot, item.relPosix, excluded);
+      }
+      for (const dsAbs of obstructingDsStores) {
+        await rm(dsAbs, { force: true });
+      }
+      for (const dirAbs of obstructingDirsBottomUp) {
+        await rmdir(dirAbs).catch((e) => {
+          if (okf.errorCode(e) !== "ENOENT") throw e;
+        });
+      }
+
+      await runBatched(toWrite, async (item) => {
+        // Re-verify path containment immediately before writing after directory changes.
+        const writeRes = await safeResolveNoSymlinkPath(resolvedRoot, item.relPosix);
+        await mkdir(path.dirname(writeRes.absolutePath), { recursive: true });
+        await writeFile(writeRes.absolutePath, item.bytes);
+      });
+
+      const restoreEntry: RecoveryLedgerEntry = {
+        id: nextCompletionId(),
+        kind: "restore",
+        created_at: new Date().toISOString(),
+        restored_from: target.id,
+        files: Object.assign(createNullMap<RecoverySnapshotFile>(), target.files),
+      };
+      await appendNativeRecoveryLedger(resolvedRoot, restoreEntry);
+      return { id: target.id, judgment: target.judgment ?? "" };
+    });
+  } catch (e) {
+    wrapRecoveryError(e, "write");
+  }
+}
+
+export async function listCompletions(workspaceRootInput: string): Promise<Completion[]> {
+  const workspaceRoot = path.resolve(workspaceRootInput);
   await okf.loadWorkspaceConfig(workspaceRoot);
-  const completion = (await listCompletions(workspaceRoot)).find((c) => c.id === completionId);
+  try {
+    const backend = await detectRecoveryBackend(workspaceRoot);
+    if (backend === "none") return [];
+    if (backend === "legacy-git") return await listLegacyGitCompletions(workspaceRoot);
+    const entries = await readNativeRecoveryLedger(workspaceRoot);
+    const completions: Completion[] = [];
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i] as RecoveryLedgerEntry;
+      if (entry.kind === "checkpoint") {
+        completions.push({ id: entry.id, judgment: entry.judgment ?? "" });
+      }
+    }
+    return completions;
+  } catch (e) {
+    wrapRecoveryError(e, "read");
+  }
+}
+
+async function createLegacyGitCheckpoint(
+  workspaceRoot: string,
+  trimmedJudgment: string,
+): Promise<Completion> {
+  await runGit(workspaceRoot, ["add", "--all"], "write");
+  await runGit(
+    workspaceRoot,
+    [...COMMIT_BASE, "--allow-empty", "-m", CHECKPOINT_SUBJECT, "-m", trimmedJudgment],
+    "write",
+  );
+  const [completion] = await listLegacyGitCompletions(workspaceRoot);
+  if (!completion) throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  return completion;
+}
+
+async function restoreLegacyGitCompletion(
+  workspaceRoot: string,
+  completionId: string,
+): Promise<Completion> {
+  const completion = (await listLegacyGitCompletions(workspaceRoot)).find(
+    (c) => c.id === completionId,
+  );
   if (!completion) throw recErr("COMPLETION_NOT_FOUND", "The completion could not be found.");
   if ((await runGit(workspaceRoot, ["status", "--porcelain"], "read")).trim().length > 0) {
     throw recErr(
@@ -792,10 +1524,7 @@ export async function restoreCompletion(
   return completion;
 }
 
-export async function listCompletions(workspaceRootInput: string): Promise<Completion[]> {
-  const workspaceRoot = path.resolve(workspaceRootInput);
-  await okf.loadWorkspaceConfig(workspaceRoot);
-  if (!(await hasReadyRepo(workspaceRoot))) return [];
+async function listLegacyGitCompletions(workspaceRoot: string): Promise<Completion[]> {
   const raw = await runGit(workspaceRoot, ["log", "-z", "--format=%H%x00%s%x00%b"], "read");
   const fields = raw.split("\0");
   const revs: Array<Completion & { subject: string }> = [];
@@ -818,16 +1547,186 @@ export async function listCompletions(workspaceRootInput: string): Promise<Compl
         .map(({ id, judgment }) => ({ id, judgment }));
 }
 
-async function hasReadyRepo(workspaceRoot: string): Promise<boolean> {
+async function inspectObstructingDirForRestore(
+  resolvedRoot: string,
+  rootRel: string,
+  toDeleteSet: ReadonlySet<string>,
+  extraExcluded: ReadonlySet<string>,
+): Promise<{ dsStorePaths: string[]; dirsBottomUp: string[] }> {
+  const dsStorePaths: string[] = [];
+  const dirsBottomUp: string[] = [];
+
+  async function walk(dirRel: string): Promise<void> {
+    if (
+      isRecoveryExcludedPath(dirRel, extraExcluded) ||
+      isExcludedDirPrefix(dirRel, extraExcluded)
+    ) {
+      throw new okf.WorkspacePathError(
+        `Path resolves outside workspace: ${dirRel}`,
+        resolvedRoot,
+        dirRel,
+      );
+    }
+    const dirRes = await safeResolveNoSymlinkPath(resolvedRoot, dirRel);
+    const entries = await readdir(dirRes.absolutePath, { withFileTypes: true });
+    for (const entry of entries) {
+      const childRel = `${dirRel}/${entry.name}`;
+      if (entry.isSymbolicLink()) {
+        await okf.safeResolveWorkspacePath(resolvedRoot, childRel);
+        throw recErr(
+          "RECOVERY_WRITE_FAILED",
+          "Workspace recovery does not support symbolic links.",
+        );
+      }
+      if (entry.isDirectory()) {
+        await walk(childRel);
+        continue;
+      }
+      if (entry.isFile()) {
+        const childRes = await safeResolveNoSymlinkPath(resolvedRoot, childRel);
+        if (entry.name === ".DS_Store") {
+          dsStorePaths.push(childRes.absolutePath);
+          continue;
+        }
+        if (isRecoveryExcludedPath(childRel, extraExcluded)) {
+          throw new okf.WorkspacePathError(
+            `Path resolves outside workspace: ${childRel}`,
+            resolvedRoot,
+            childRel,
+          );
+        }
+        if (toDeleteSet.has(childRel)) continue;
+      }
+      throw recErr("RECOVERY_WRITE_FAILED", "Workspace recovery could not be completed.");
+    }
+    dirsBottomUp.push(dirRes.absolutePath);
+  }
+
+  await walk(rootRel);
+  return { dsStorePaths, dirsBottomUp };
+}
+
+async function hasReadyLegacyGitRepo(workspaceRoot: string): Promise<boolean> {
+  const rootRes = await okf.safeResolveWorkspacePath(workspaceRoot, ".");
+  const resolvedRoot = rootRes.workspaceRoot;
+  const gitAbs = path.join(resolvedRoot, ".git");
+  let st: Stats;
   try {
-    await lstat(path.join(workspaceRoot, ".git"));
+    st = await lstat(gitAbs);
   } catch (e) {
     const code = okf.errorCode(e);
     if (code === "ENOENT" || code === "ENOTDIR") return false;
     throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
   }
-  const count = await runGit(workspaceRoot, ["rev-list", "--all", "--count"], "read");
-  return (Number.parseInt(count.trim(), 10) || 0) > 0;
+  if (st.isSymbolicLink()) {
+    throw new okf.WorkspacePathError("Path resolves outside workspace: .git", resolvedRoot, ".git");
+  }
+  if (!st.isDirectory()) {
+    if (st.isFile()) {
+      const raw = (await readFile(gitAbs, "utf8")).trim();
+      if (raw.startsWith("gitdir:")) {
+        const target = raw.slice(7).trim();
+        await okf.safeResolveWorkspacePath(resolvedRoot, target);
+      }
+    }
+    return false;
+  }
+  if (!(await legacyGitDirMayHaveCommits(resolvedRoot))) return false;
+  try {
+    const count = await runGit(resolvedRoot, ["rev-list", "--all", "--count"], "read");
+    return (Number.parseInt(count.trim(), 10) || 0) > 0;
+  } catch (e) {
+    if (e instanceof RecoveryError && e.code === "RECOVERY_READ_FAILED") return false;
+    throw e;
+  }
+}
+
+async function legacyGitDirMayHaveCommits(resolvedRoot: string): Promise<boolean> {
+  const headRes = await safeResolveNoSymlinkPath(resolvedRoot, ".git/HEAD");
+  let headSt: Stats;
+  try {
+    headSt = await lstat(headRes.absolutePath);
+  } catch (e) {
+    const code = okf.errorCode(e);
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw recErr("RECOVERY_READ_FAILED", "Workspace recovery could not be read.");
+  }
+  if (headSt.isSymbolicLink()) {
+    throw new okf.WorkspacePathError(
+      "Path resolves outside workspace: .git/HEAD",
+      resolvedRoot,
+      ".git/HEAD",
+    );
+  }
+  if (!headSt.isFile()) return false;
+  const head = (await readFile(headRes.absolutePath, "utf8")).trim();
+  if (head.length === 0) return false;
+  if (!head.startsWith("ref:")) {
+    return /^[0-9a-f]{40,64}$/i.test(head);
+  }
+  const refName = head.slice(4).trim();
+  if (!isSafeSnapshotRelPath(refName)) {
+    throw new okf.WorkspacePathError(
+      `Path resolves outside workspace: .git/${refName}`,
+      resolvedRoot,
+      `.git/${refName}`,
+    );
+  }
+
+  const looseRefRes = await safeResolveNoSymlinkPath(resolvedRoot, `.git/${refName}`);
+  const looseSt = await lstat(looseRefRes.absolutePath).catch((e) =>
+    okf.errorCode(e) === "ENOENT" || okf.errorCode(e) === "ENOTDIR" ? undefined : Promise.reject(e),
+  );
+  if (looseSt) {
+    if (looseSt.isSymbolicLink()) {
+      throw new okf.WorkspacePathError(
+        `Path resolves outside workspace: .git/${refName}`,
+        resolvedRoot,
+        `.git/${refName}`,
+      );
+    }
+    if (looseSt.isFile()) return true;
+  }
+
+  const packedRes = await safeResolveNoSymlinkPath(resolvedRoot, ".git/packed-refs");
+  const packedSt = await lstat(packedRes.absolutePath).catch((e) =>
+    okf.errorCode(e) === "ENOENT" || okf.errorCode(e) === "ENOTDIR" ? undefined : Promise.reject(e),
+  );
+  if (packedSt) {
+    if (packedSt.isSymbolicLink()) {
+      throw new okf.WorkspacePathError(
+        "Path resolves outside workspace: .git/packed-refs",
+        resolvedRoot,
+        ".git/packed-refs",
+      );
+    }
+    if (packedSt.isFile()) {
+      const packed = await readFile(packedRes.absolutePath, "utf8");
+      for (const line of packed.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0 || trimmed.startsWith("#") || trimmed.startsWith("^")) continue;
+        const parts = trimmed.split(/\s+/);
+        if (parts[1] === refName) return true;
+      }
+    }
+  }
+
+  const reftableRes = await safeResolveNoSymlinkPath(resolvedRoot, ".git/reftable");
+  const reftableSt = await lstat(reftableRes.absolutePath).catch((e) =>
+    okf.errorCode(e) === "ENOENT" || okf.errorCode(e) === "ENOTDIR" ? undefined : Promise.reject(e),
+  );
+  if (reftableSt) {
+    if (reftableSt.isSymbolicLink()) {
+      throw new okf.WorkspacePathError(
+        "Path resolves outside workspace: .git/reftable",
+        resolvedRoot,
+        ".git/reftable",
+      );
+    }
+    if (reftableSt.isDirectory()) return true;
+  }
+
+  return false;
 }
 
 async function runGit(
@@ -846,9 +1745,25 @@ async function runGit(
 }
 
 function recoveryEnv(timestamp?: string): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith("GIT_")),
-  );
+  const env: NodeJS.ProcessEnv = {};
+  let pathValue: string | undefined;
+  let hasExactUpperPath = false;
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toUpperCase().startsWith("GIT_")) continue;
+    if (process.platform === "win32" && k.toLowerCase() === "path") {
+      if (k === "PATH") {
+        pathValue = v;
+        hasExactUpperPath = true;
+      } else if (!hasExactUpperPath && pathValue === undefined) {
+        pathValue = v;
+      }
+      continue;
+    }
+    env[k] = v;
+  }
+  if (process.platform === "win32" && pathValue !== undefined) {
+    env.PATH = pathValue;
+  }
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
   if (timestamp !== undefined) {

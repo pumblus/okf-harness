@@ -136,7 +136,7 @@ export async function useFakeDoctorEnv() {
   const bin = path.join(root, "bin");
   await mkdir(home, { recursive: true });
   await mkdir(bin, { recursive: true });
-  for (const name of ["git", "npm", "pnpm"]) {
+  for (const name of ["npm", "pnpm"]) {
     if (process.platform !== "win32") {
       await writeFakeExecutable(bin, name);
     }

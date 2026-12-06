@@ -288,9 +288,13 @@ describe("@okf-harness/setup", () => {
     expect(plan.stdout).toContain("[ ] OpenClaw - native-supported - detected - opt-in");
     expect(plan.stdout).toContain("Install later");
     expect(plan.stdout).toContain("Remote checks: not requested.");
+    expect(plan.stdout).not.toContain("\nWarnings\n");
+    expect(plan.stdout).not.toContain("workspace recovery dependency");
 
     const remote = await execSetup(["--dry-run", "--verify-remote"], { env: { PATH: "" } });
     expect(remote.stdout).toContain("Remote checks: requested with --verify-remote");
+    expect(remote.stdout).not.toContain("\nWarnings\n");
+    expect(remote.stdout).not.toContain("workspace recovery dependency");
 
     const oldNode = await execSetup(["--dry-run"], { env: { PATH: "" }, nodeVersion: "v20.19.0" });
     expect(oldNode.exitCode).toBe(1);

@@ -692,7 +692,7 @@ export function createWorkspacePlan(options: { name: string; now?: Date }) {
     ...GITKEEP_DIRS.map((d): [string, string] => [`${d}/.gitkeep`, ""]),
     [
       ".gitignore",
-      "# OKF Harness generated caches\n.okfh/cache/\n.okfh/*.sqlite\n.okfh/backlinks.json\n.okfh/reports/graph.html\n.okfh/reports/*.tmp\n\n# OS\n.DS_Store\n\n# Secrets\n.env\n.env.*\n!.env.example\n",
+      "# OKF Harness generated caches\n.okfh/cache/\n.okfh/recovery/\n.okfh/*.sqlite\n.okfh/backlinks.json\n.okfh/reports/graph.html\n.okfh/reports/*.tmp\n\n# OS\n.DS_Store\n\n# Secrets\n.env\n.env.*\n!.env.example\n",
     ],
     [".okfh/manifest.jsonl", ""],
     ["okfh.config.yaml", stringifyYaml(config)],

@@ -18,7 +18,6 @@ Requirements for normal use:
 
 - macOS, Windows, or Linux
 - Node.js 22 or newer
-- workspace recovery dependency (checked by setup or `okfh doctor --json`)
 - npm access when a pinned runtime version is first fetched
 
 Repository development additionally requires `pnpm`; check that environment with `okfh doctor --dev --json`.
@@ -60,7 +59,7 @@ For workspace `status` and `check`, `next` reports the top-priority Workspace ne
 
 ### doctor
 
-Checks the running CLI, Node.js, the workspace recovery dependency, runtime platform, native host CLI detection, unified host entrypoint status, and workspace readiness when a workspace can be resolved. `pnpm` is required only for repository development and is checked by `--dev`.
+Checks the running CLI, Node.js, built-in workspace recovery, runtime platform, native host CLI detection, unified host entrypoint status, and workspace readiness when a workspace can be resolved. `pnpm` is required only for repository development and is checked by `--dev`.
 
 ```bash
 okfh doctor --json

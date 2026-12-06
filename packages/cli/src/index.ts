@@ -182,7 +182,8 @@ function registerInitCommand(
       }
 
       const ok = res.lint.ok && (install?.conflicts.length ?? 0) === 0;
-      const vis = (vals: string[]) => [...new Set(vals)].filter((f) => !/(^|\/)\.git/.test(f));
+      const vis = (vals: string[]) =>
+        [...new Set(vals)].filter((f) => !/(^|\/)(?:\.git|\.okfh\/recovery(?:\/|$))/.test(f));
       const refresh =
         ok && !res.dryRun && (agentTarget === "claude" || agentTarget === "codex")
           ? await rt.createWorkspaceRefreshHint({
