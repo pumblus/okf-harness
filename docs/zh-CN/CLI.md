@@ -18,7 +18,6 @@ npx --package @okf-harness/cli okfh doctor --json
 
 - macOS、Windows 或 Linux
 - Node.js 22 或更高版本
-- 工作区恢复依赖（由 setup 或 `okfh doctor --json` 检查）
 - 首次获取某个固定运行时版本时可访问 npm
 
 参与仓库开发时额外需要 `pnpm`；用 `okfh doctor --dev --json` 检查开发环境。
@@ -60,7 +59,7 @@ npx --package @okf-harness/cli okfh doctor --json
 
 ### doctor
 
-检查 CLI 运行环境、Node.js、工作区恢复依赖、运行平台、原生宿主 CLI 检测、统一宿主入口状态，以及可解析到工作区时的工作区就绪状态。`pnpm` 只在参与仓库开发时需要，并由 `--dev` 检查。
+检查 CLI 运行环境、Node.js、内置工作区恢复、运行平台、原生宿主 CLI 检测、统一宿主入口状态，以及可解析到工作区时的工作区就绪状态。`pnpm` 只在参与仓库开发时需要，并由 `--dev` 检查。
 
 ```bash
 okfh doctor --json

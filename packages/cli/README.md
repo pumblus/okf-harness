@@ -12,7 +12,7 @@ Try a transient diagnostic without a global install:
 npx --package @okf-harness/cli okfh doctor --json
 ```
 
-Runtime requirements are macOS, Windows, or Linux; Node.js 22 or newer; the workspace recovery dependency checked by `okfh doctor --json`; and this package. Repository development additionally requires `pnpm` and can be checked with `okfh doctor --dev --json`.
+Runtime requirements are macOS, Windows, or Linux; Node.js 22 or newer; and this package (workspace recovery is built in). Repository development additionally requires `pnpm` and can be checked with `okfh doctor --dev --json`.
 
 Direct CLI use does not write the unified host entrypoint. Use `@okf-harness/setup` or a native agent integration for ordinary setup, and use `okfh doctor --json` or the compatibility-named `okfh bootstrap` only for diagnostics or advanced fallback repair.
 

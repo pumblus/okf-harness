@@ -115,15 +115,12 @@ export async function runDoctor(options: RunDoctorOptions = {}) {
     ),
     chk("runtime-platform", "Runtime platform", platLabel ? "pass" : "fail", platMsg, platDet),
     chk("runtime-node", "Node.js", nodeOk ? "pass" : "fail", nodeMsg, nodeDet),
-    await checkExe(
-      platform,
-      env,
-      runExe,
-      "git",
+    chk(
       "runtime-recovery",
       "Workspace recovery",
-      "workspace recovery dependency is unavailable.",
-      "workspace recovery",
+      "pass",
+      "Runtime check passed: built-in workspace recovery is available.",
+      { builtIn: true },
     ),
   ];
   if (options.dev === true) {

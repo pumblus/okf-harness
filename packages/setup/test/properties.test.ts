@@ -281,6 +281,8 @@ describe("@okf-harness/setup formal invariants & historical bug properties", () 
         const allVerified = entries.every((e) => e.probeOutcome === "verified");
         expect(res.exitCode).toBe(allVerified ? 0 : 1);
         expect(`${res.stdout}${res.stderr}`).not.toContain(secretPrefix);
+        expect(res.stdout).not.toContain("\nWarnings\n");
+        expect(res.stdout).not.toContain("workspace recovery dependency");
 
         for (const e of entries) {
           const prof = nativeIntegrationProfile(e.id);

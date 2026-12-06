@@ -360,19 +360,11 @@ async function createSetupPlan(
       };
     }),
   );
-  const [gitPath, shadowingInstalls] = await Promise.all([
-    pack.findExecutable("git", options.env),
-    pack.detectShadowingGlobalInstalls({
-      ...options,
-      runCommand: shadowProbe(options.runCommand, options.env),
-    }),
-  ]);
-  const warnings =
-    gitPath === undefined
-      ? [
-          "Warning: workspace recovery dependency is unavailable, but native integration planning can continue.",
-        ]
-      : [];
+  const shadowingInstalls = await pack.detectShadowingGlobalInstalls({
+    ...options,
+    runCommand: shadowProbe(options.runCommand, options.env),
+  });
+  const warnings: string[] = [];
   return {
     setupVersion: packageVersion,
     nodeVersion: options.nodeVersion,

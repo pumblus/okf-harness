@@ -7,7 +7,7 @@ export const validWorkspaceFixture = path.resolve("packages/core/test/fixtures/v
 
 export async function makeTempDir(prefix: string): Promise<string> {
   const root = await mkdtemp(path.join(tmpdir(), prefix));
-  onTestFinished(() => rm(root, { force: true, recursive: true }));
+  onTestFinished(() => rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 }));
   return root;
 }
 

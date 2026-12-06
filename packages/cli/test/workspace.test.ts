@@ -15,9 +15,11 @@ import { describe, expect, it } from "vitest";
 import {
   initWs,
   makeTempDir,
+  NO_SUBSTRATE_WORDS,
   okfh,
   okfhText,
   removeRuntimePin,
+  scrubOpaqueTokens,
   useFakeDoctorEnv,
 } from "./helpers.js";
 
@@ -37,7 +39,7 @@ const NEXT_ANSWER =
   "Ask your agent to answer these questions from synthesized wiki evidence: what is the source mainly about, what are its key conclusions, and where does the evidence come from?";
 
 describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, and smoke", () => {
-  it("validates init flags, adapters, dry-run, git recovery requirement, non-empty, log removal, and nesting", async () => {
+  it("validates init flags, adapters, dry-run, built-in recovery without git, non-empty, log removal, and nesting", async () => {
     const root = await makeTempDir("okfh-init-");
     const ws1 = path.join(root, "ws-no-agent");
     expect((await okfh("init", ws1, "--name", "AI Research")).error).toMatchObject({
@@ -124,17 +126,24 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     ).toBe("INIT_NOT_EMPTY");
     expect(await readFile(path.join(nonEmpty, "keep.txt"), "utf8")).toBe("do not overwrite\n");
 
-    const noGitWs = path.join(root, "no-recovery");
+    const noGitWs = path.join(root, "built-in-recovery");
+    const pathKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === "path");
+    const savedPathKeys = [...new Set(["PATH", ...pathKeys])];
+    const savedPaths = Object.fromEntries(savedPathKeys.map((k) => [k, process.env[k]]));
+    for (const k of pathKeys) delete process.env[k];
     process.env.PATH = "";
     try {
-      const noGit = await okfh("init", noGitWs, "--name", "NoGit", "--agents", "none");
-      expect(noGit.exitCode).toBe(4);
-      expect(noGit.error.error.code).toBe("RECOVERY_UNAVAILABLE");
-      expect(noGit.stderr).not.toMatch(/git|commit|hash|branch/i);
-      await expect(stat(noGitWs)).rejects.toMatchObject({ code: "ENOENT" });
+      const noGit = await okfh("init", noGitWs, "--name", "Standalone", "--agents", "none");
+      expect(noGit.exitCode).toBe(0);
+      expect(scrubOpaqueTokens(noGit.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(noGit.stderr)).not.toMatch(NO_SUBSTRATE_WORDS);
+      await expect(stat(path.join(noGitWs, ".okfh/recovery/ledger.jsonl"))).resolves.toBeDefined();
+      await expect(stat(path.join(noGitWs, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
-      if (origPath === undefined) delete process.env.PATH;
-      else process.env.PATH = origPath;
+      for (const k of savedPathKeys) {
+        if (savedPaths[k] === undefined) delete process.env[k];
+        else process.env[k] = savedPaths[k];
+      }
     }
   });
 

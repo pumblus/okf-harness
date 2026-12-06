@@ -72,7 +72,12 @@ export function compoundingKnowledgeTopic(overview: string): string {
   return `---\ntype: Topic\ntitle: Compounding Knowledge\ndescription: Persistent synthesis maintained by an agent.\n---\n\n# Overview\n\n${overview}\n\n# Citations\n\n- [LLM Wiki Source](/references/llm-wiki-source.md)\n`;
 }
 
-export const NO_SUBSTRATE_WORDS = /git|commit|hash|branch/i;
+export const NO_SUBSTRATE_WORDS = /\b(?:git|commit|hash|branch)\b|\.git(?:ignore)?\b/i;
+export function scrubOpaqueTokens(raw: string): string {
+  return raw
+    .replace(/\bcompletion_[A-Za-z0-9_-]+\b/g, "completion_<id>")
+    .replace(/\bokfh-[a-z-]+-[A-Za-z0-9_-]{6,}\b/g, "okfh-<tmp>");
+}
 type RegisteredSource = { id: string; path: string; [field: string]: unknown };
 
 export async function addSource(workspace: string, input: string): Promise<RegisteredSource> {
@@ -136,7 +141,7 @@ export async function useFakeDoctorEnv() {
   const bin = path.join(root, "bin");
   await mkdir(home, { recursive: true });
   await mkdir(bin, { recursive: true });
-  for (const name of ["git", "npm", "pnpm"]) {
+  for (const name of ["npm", "pnpm"]) {
     if (process.platform !== "win32") {
       await writeFakeExecutable(bin, name);
     }
