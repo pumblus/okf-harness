@@ -76,7 +76,7 @@ class CliCommandBuilder {
 }
 
 const GLOBAL_VALUE_FLAGS = new Set(
-  "--workspace --name --agents --limit --budget --max-chars --section --section-id --offset --judgment --note".split(
+  "--workspace --name --agents --limit --budget --max-chars --section --section-id --offset --judgment --note --text --title --source-url --original-filename".split(
     " ",
   ),
 );
