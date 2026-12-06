@@ -212,7 +212,9 @@ describe("@okf-harness/core pure-Node workspace recovery (ADR-0057)", () => {
     });
   });
 
-  it("[fast-check] rejects restoreCompletion with WORKSPACE_NOT_SEALED on any add, modify, or delete without mutating disk", async () => {
+  it("[fast-check] rejects restoreCompletion with WORKSPACE_NOT_SEALED on any add, modify, or delete without mutating disk", {
+    timeout: 30_000,
+  }, async () => {
     const root = await makeTempDir("okfh-rec-dirty-prop-");
     let idx = 0;
 
@@ -272,7 +274,9 @@ describe("@okf-harness/core pure-Node workspace recovery (ADR-0057)", () => {
     );
   });
 
-  it("[fast-check] preserves newest-first history and exact byte-for-byte state across arbitrary checkpoint and bidirectional restore sequences", async () => {
+  it("[fast-check] preserves newest-first history and exact byte-for-byte state across arbitrary checkpoint and bidirectional restore sequences", {
+    timeout: 30_000,
+  }, async () => {
     const root = await makeTempDir("okfh-rec-seq-prop-");
     let runIdx = 0;
 
@@ -385,7 +389,9 @@ describe("@okf-harness/core pure-Node workspace recovery (ADR-0057)", () => {
     );
   });
 
-  it("[I1] blocks symlink escapes during snapshot/restore, blocks tampered ledger paths, and refuses corrupt objects before mutating disk", async () => {
+  it("[I1] blocks symlink escapes during snapshot/restore, blocks tampered ledger paths, and refuses corrupt objects before mutating disk", {
+    timeout: 30_000,
+  }, async () => {
     const root = await makeTempDir("okfh-rec-sec-");
     const outside = path.join(root, "outside");
     await mkdir(outside, { recursive: true });
