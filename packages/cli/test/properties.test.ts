@@ -461,8 +461,7 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
             root,
             `ws-${kind}-${token}-${Math.random().toString(36).slice(2, 6)}`,
           );
-          const init = await okfh("init", ws, "--name", `WS ${token}`, "--agents", "none");
-          expect(init.exitCode).toBe(0);
+          await core.initWorkspace({ workspaceRoot: ws, name: `WS ${token}` });
           if (kind === "blocked") {
             await writeFile(path.join(ws, "wiki/topics/bad.md"), "no frontmatter at all\n", "utf8");
           } else if (kind === "needs_attention") {
@@ -602,10 +601,12 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
   });
 
   it("[b35a2f4, 5828815, c1281ca, 4910fef] splits real PATH delimiters by platform, escapes refresh commands, and validates openGraphReport", async () => {
-    const root = await makeTempDir("okfh-path-prop-");
-    const decoy1 = path.join(root, "decoy1");
-    const decoy2 = path.join(root, "decoy2");
-    const realBin = path.join(root, "real-bin");
+    const cacheDir = path.join(process.cwd(), "node_modules", ".cache");
+    await mkdir(cacheDir, { recursive: true });
+    const root = await makeTempDir(path.join(cacheDir, "okfh-path-prop-"));
+    const decoy1 = path.relative(process.cwd(), path.join(root, "decoy1"));
+    const decoy2 = path.relative(process.cwd(), path.join(root, "decoy2"));
+    const realBin = path.relative(process.cwd(), path.join(root, "real-bin"));
     await mkdir(decoy1, { recursive: true });
     await mkdir(decoy2, { recursive: true });
     await writeFakeExecutable(realBin, "claude");

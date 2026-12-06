@@ -117,6 +117,7 @@ export async function runDoctor(options: RunDoctorOptions = {}) {
     chk("runtime-node", "Node.js", nodeOk ? "pass" : "fail", nodeMsg, nodeDet),
     await checkExe(
       platform,
+      env,
       runExe,
       "git",
       "runtime-recovery",
@@ -129,6 +130,7 @@ export async function runDoctor(options: RunDoctorOptions = {}) {
     runtimeChecks.push(
       await checkExe(
         platform,
+        env,
         runExe,
         "pnpm",
         "runtime-pnpm",
@@ -214,6 +216,7 @@ export async function runDoctor(options: RunDoctorOptions = {}) {
 
 async function checkExe(
   platform: NodeJS.Platform | string,
+  env: NodeJS.ProcessEnv,
   runExe: RunExecutable,
   exe: string,
   id: string,
@@ -224,6 +227,7 @@ async function checkExe(
 ): Promise<DoctorCheck> {
   try {
     const { stdout, stderr } = await runExe(exe, ["--version"], {
+      env,
       shell: pack.shouldUseWindowsShell(platform, exe),
     });
     const out = `${stdout}${stderr}`.trim();

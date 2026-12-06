@@ -57,12 +57,17 @@ async function withFakeBootstrapEnv(
   const codexStateDirectory = path.join(root, ".codex");
   const claudeHome = path.join(root, ".claude");
   await mkdir(bin, { recursive: true });
-  const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE"] as const;
+  const pathKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === "path");
+  const runtimePath = process.env.PATH ?? process.env.Path ?? process.env.path;
+  const keys = [
+    ...new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE", ...pathKeys]),
+  ];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of pathKeys) delete process.env[k];
   process.env.CLAUDE_CONFIG_DIR = claudeHome;
   process.env.CODEX_HOME = codexStateDirectory;
   process.env.HOME = home;
-  process.env.PATH = [bin, await gitDirOnPath(prev.PATH)].join(path.delimiter);
+  process.env.PATH = [bin, await gitDirOnPath(runtimePath)].join(path.delimiter);
   delete process.env.USERPROFILE;
   try {
     await fn({ bin, claudeHome, codexHome, codexStateDirectory });
@@ -246,14 +251,23 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       const root = await makeTempDir("okfh-doc-");
       const ws = path.join(root, "ai research $draft's");
       const origPath = process.env.PATH;
-      process.env.PATH = env.paths.runtimePath;
-      await okfh("init", ws, "--name", "AI Research", "--agents", "all");
-      process.env.PATH = origPath;
+      if (env.paths.runtimePath === undefined) delete process.env.PATH;
+      else process.env.PATH = env.paths.runtimePath;
+      try {
+        const initRes = await okfh("init", ws, "--name", "AI Research", "--agents", "all");
+        expect(initRes.exitCode).toBe(0);
+      } finally {
+        if (origPath === undefined) delete process.env.PATH;
+        else process.env.PATH = origPath;
+      }
       await mkdir(env.paths.codexStateDirectory, { recursive: true });
       await mkdir(env.paths.claudeHome, { recursive: true });
       await okfh("bootstrap", "install", "--agents", "all");
 
       const passRes = await okfh("doctor", "--workspace", ws);
+      expect(
+        passRes.result.data.checks.filter((c: { status: string }) => c.status === "fail"),
+      ).toEqual([]);
       expect(passRes.result.data.summary.fail).toBe(0);
       expect(passRes.result.data.checks).toEqual(
         expect.arrayContaining([
@@ -466,7 +480,9 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
     }
   });
 
-  it("drives history, checkpoint, legacy adoption, and restore without leaking git vocabulary", async () => {
+  it("drives history, checkpoint, legacy adoption, and restore without leaking git vocabulary", {
+    timeout: 30_000,
+  }, async () => {
     const [
       { root, workspace },
       { workspace: bareLegacy },

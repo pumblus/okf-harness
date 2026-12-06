@@ -1437,7 +1437,10 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
         for (const item of brief.evidence) {
           for (const cue of item.continuationCues) {
             expect(cue.command).toContain("-- '-dash'\\''concept'");
-            expect(cue.command).toContain("/sub '\\''dir'");
+            expect(cue.command).toContain(
+              `--workspace '${snapshot.workspaceRoot.replaceAll("'", "'\\''")}'`,
+            );
+            expect(cue.command).toContain(`${path.sep}sub '\\''dir'`);
           }
         }
       }),

@@ -28,14 +28,14 @@ jobs:
       - run: pnpm -w run typecheck
       - run: pnpm -w run site:build
       - run: pnpm -w run build
-      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --pack-only .tmp-tarballs
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --pack-only tmp-tarballs
       - uses: actions/upload-artifact@v4
         with:
           name: npm-tarballs
-          path: .tmp-tarballs/*.tgz
+          path: tmp-tarballs/*.tgz
           retention-days: 1
           if-no-files-found: error
-      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir .tmp-tarballs
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir tmp-tarballs
 
   test:
     strategy:
@@ -82,5 +82,5 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: npm-tarballs
-          path: .tmp-tarballs
-      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir .tmp-tarballs
+          path: tmp-tarballs
+      - run: node scripts/smoke-npm-tarballs.mjs --skip-build --tarballs-dir tmp-tarballs

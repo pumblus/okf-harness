@@ -91,11 +91,24 @@ export async function findExecutable(
   return undefined;
 }
 
+function sanitizeChildEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv | undefined {
+  if (process.platform !== "win32") return env;
+  const src = env ?? process.env;
+  const pathVal = src.PATH ?? src.Path ?? src.path;
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k.toLowerCase() === "path") continue;
+    out[k] = v;
+  }
+  if (pathVal !== undefined) out.PATH = pathVal;
+  return out;
+}
+
 const execFileAsync = promisify(execFile);
 export const defaultProbeRunner: ProbeRunner = async (cmd, args, opts) => {
   const { stdout, stderr } = await execFileAsync(cmd, args, {
     cwd: opts.cwd,
-    env: opts.env,
+    env: sanitizeChildEnv(opts.env),
     maxBuffer: Number.MAX_SAFE_INTEGER,
     shell: opts.shell === true,
     windowsHide: true,

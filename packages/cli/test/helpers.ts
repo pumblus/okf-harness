@@ -6,7 +6,7 @@ import { runCli } from "../src/index.js";
 
 export async function makeTempDir(prefix: string): Promise<string> {
   const root = await mkdtemp(prefix.includes(path.sep) ? prefix : path.join(tmpdir(), prefix));
-  onTestFinished(() => rm(root, { force: true, recursive: true }));
+  onTestFinished(() => rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 }));
   return root;
 }
 
@@ -134,26 +134,39 @@ export async function useFakeDoctorEnv() {
   const codexStateDirectory = path.join(root, ".codex");
   const claudeHome = path.join(root, ".claude");
   const bin = path.join(root, "bin");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
   for (const name of ["git", "npm", "pnpm"]) {
-    await writeFakeExecutable(bin, name);
+    if (process.platform !== "win32") {
+      await writeFakeExecutable(bin, name);
+    }
     await writeFile(path.join(bin, `${name}.cmd`), "@exit /b 0\r\n", "utf8");
     await chmod(path.join(bin, `${name}.cmd`), 0o755);
   }
-  const keys = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE"] as const;
+  const pathKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === "path");
+  const runtimePath = process.env.PATH ?? process.env.Path ?? process.env.path;
+  const keys = [
+    ...new Set(["CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "PATH", "USERPROFILE", ...pathKeys]),
+  ];
   const previous = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of pathKeys) delete process.env[k];
+  const fakePath =
+    process.platform === "win32"
+      ? [bin, path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32")].join(";")
+      : bin;
   process.env.CLAUDE_CONFIG_DIR = claudeHome;
   process.env.CODEX_HOME = codexStateDirectory;
   process.env.HOME = home;
-  process.env.PATH = bin;
+  process.env.PATH = fakePath;
   delete process.env.USERPROFILE;
   return {
-    paths: { claudeHome, codexStateDirectory, runtimePath: previous.PATH },
+    paths: { claudeHome, codexStateDirectory, runtimePath },
     restore: async () => {
       for (const k of keys) {
         if (previous[k] === undefined) delete process.env[k];
         else process.env[k] = previous[k];
       }
-      await rm(root, { force: true, recursive: true });
+      await rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
     },
   };
 }

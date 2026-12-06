@@ -26,7 +26,15 @@ import {
 
 async function makeTempRoot(): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), "okfh-pack-prop-"));
-  onTestFinished(() => rm(dir, { force: true, recursive: true }));
+  onTestFinished(() => rm(dir, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 }));
+  return dir;
+}
+
+async function makeColonFreeTempRoot(prefix: string): Promise<string> {
+  const cacheDir = path.join(process.cwd(), "node_modules", ".cache");
+  await mkdir(cacheDir, { recursive: true });
+  const dir = await mkdtemp(path.join(cacheDir, prefix));
+  onTestFinished(() => rm(dir, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -409,6 +417,7 @@ describe("@okf-harness/agent-pack formal invariants & historical bug properties"
 
   it("matches @npmcli/config global prefix precedence across POSIX/Windows builtin npmrc, APPDATA, and env overrides", async () => {
     const root = await makeTempRoot();
+    const posixRoot = await makeColonFreeTempRoot("okfh-pack-posix-");
     const pkg = "@pumblus/okf-harness";
     const verArb = fc
       .tuple(fc.nat({ max: 9 }), fc.nat({ max: 20 }), fc.nat({ max: 20 }))
@@ -428,10 +437,11 @@ describe("@okf-harness/agent-pack formal invariants & historical bug properties"
           "env-NPM_CONFIG_PREFIX",
         ),
         async (installedVer, overrideKind) => {
-          const base = await mkdtemp(path.join(root, "posix-"));
+          const base = await mkdtemp(path.join(posixRoot, "posix-"));
           const home = path.join(base, "home");
           const prefix = path.join(base, "prefix");
           const binDir = path.join(prefix, "bin");
+          const relBinDir = path.relative(process.cwd(), binDir);
           const npmCli = path.join(prefix, "lib/node_modules/npm/bin/npm-cli.js");
           await mkdir(home, { recursive: true });
           await mkdir(binDir, { recursive: true });
@@ -458,7 +468,7 @@ describe("@okf-harness/agent-pack formal invariants & historical bug properties"
             await writeFile(path.join(home, ".npmrc"), "globalconfig = /custom/npmrc\n");
           }
           const env: NodeJS.ProcessEnv = {
-            PATH: binDir,
+            PATH: relBinDir,
             HOME: home,
             ...(overrideKind === "env-PREFIX" ? { PREFIX: "/custom" } : {}),
             ...(overrideKind === "env-DESTDIR" ? { DESTDIR: "/stage" } : {}),
