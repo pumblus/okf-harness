@@ -67,5 +67,10 @@ Each ADR is a short record of one durable OKF Harness product decision. Read the
 | 0052 | Use one host-probe module for setup, doctor, and refresh | Active |
 | 0053 | Load one workspace snapshot per read-side invocation | Active |
 | 0054 | Use one-minor deprecated transition aliases before cutting public exports | Active |
+| 0055 | Provide a thin MCP and MCPB channel for sandboxed desktop agents | Active |
+| 0056 | Upgrade the graph report into a self-contained offline wiki viewer | Active |
+| 0057 | Use pure-Node content-addressed snapshots for workspace recovery | Active |
+| 0058 | Support inbox staging and host-captured source snapshots | Active |
+| 0059 | Guide a single Wiki hub folder and plain-language desktop UX | Active |
 
 Superseded decisions were replaced in full; partially superseded decisions keep part of their scope active, as stated in their `_Status:` lines.
