@@ -1,5 +1,14 @@
 import { readFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { TextDecoder } from "node:util";
 import { parseDocument, parse as parseYaml } from "yaml";
@@ -314,6 +323,10 @@ export type MarkdownFrontmatter =
 
 const CLOSING_FENCE_RE = /^---/m;
 const DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+const SIMPLE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const RESERVED_YAML_KEY_RE = /^(?:true|false|null)$/i;
+const YAML_CORE_SPECIAL_NUM_RE =
+  /^(?:[+-]?0\d|[+-]?0[xXoO]|-0(?:\.0*)?$|\+\d|[+-]?\.|[+-]?\d+\.(?:$|[eE][+-]?\d+$)|[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$)/;
 
 export function parseMarkdownFrontmatter(markdown: string): MarkdownFrontmatter {
   if (!markdown.startsWith("---\n") && !markdown.startsWith("---\r\n")) {
@@ -344,12 +357,28 @@ function fastParseSimpleYaml(block: string): Record<string, unknown> | undefined
   let secKey: string | undefined;
   let secMap: Record<string, unknown> | undefined;
   let secList: unknown[] | undefined;
+  let nestedKey: string | undefined;
+  let nestedList: unknown[] | undefined;
 
   for (const rawLine of block.split(/\r?\n/)) {
     if (rawLine.trim().length === 0) continue;
     if (rawLine.includes("\t")) return undefined;
+    if (rawLine.startsWith("    ")) {
+      if (secMap === undefined || nestedKey === undefined || !rawLine.startsWith("    - "))
+        return undefined;
+      const val = parseSimpleScalar(rawLine.slice(6).trim());
+      if (val === undefined) return undefined;
+      if (!nestedList) {
+        nestedList = [];
+        secMap[nestedKey] = nestedList;
+      }
+      nestedList.push(val);
+      continue;
+    }
     if (rawLine.startsWith("  ")) {
-      if (secKey === undefined || rawLine.startsWith("    ")) return undefined;
+      if (secKey === undefined || rawLine.startsWith("   ")) return undefined;
+      nestedKey = undefined;
+      nestedList = undefined;
       const trimmed = rawLine.slice(2);
       if (trimmed.startsWith("- ")) {
         if (secMap !== undefined) return undefined;
@@ -364,10 +393,15 @@ function fastParseSimpleYaml(block: string): Record<string, unknown> | undefined
       }
       if (secList !== undefined) return undefined;
       const kv = splitKv(trimmed);
-      if (!kv || kv.key in (secMap ?? {}) || kv.raw === "") return undefined;
+      if (!kv || kv.key in (secMap ?? {})) return undefined;
       if (!secMap) {
         secMap = {};
         out[secKey] = secMap;
+      }
+      if (kv.raw === "") {
+        nestedKey = kv.key;
+        secMap[kv.key] = null;
+        continue;
       }
       const val = parseSimpleValue(kv.raw);
       if (val === undefined) return undefined;
@@ -378,6 +412,8 @@ function fastParseSimpleYaml(block: string): Record<string, unknown> | undefined
     secKey = undefined;
     secMap = undefined;
     secList = undefined;
+    nestedKey = undefined;
+    nestedList = undefined;
     const top = splitKv(rawLine);
     if (!top || top.key in out) return undefined;
     if (top.raw === "") {
@@ -397,7 +433,9 @@ function splitKv(line: string): { key: string; raw: string } | undefined {
   if (idx <= 0) return undefined;
   const key = line.slice(0, idx);
   const after = line.slice(idx + 1);
-  return /^[A-Za-z0-9_-]+$/.test(key) && (after.length === 0 || after[0] === " ")
+  return SIMPLE_KEY_RE.test(key) &&
+    !RESERVED_YAML_KEY_RE.test(key) &&
+    (after.length === 0 || after[0] === " ")
     ? { key, raw: after.trim() }
     : undefined;
 }
@@ -408,7 +446,9 @@ function parseSimpleValue(raw: string): unknown {
   if (inner.length === 0) return [];
   const items: unknown[] = [];
   for (const part of inner.split(",")) {
-    const val = parseSimpleScalar(part.trim());
+    const trimmed = part.trim();
+    if (trimmed.length === 0) return undefined;
+    const val = parseSimpleScalar(trimmed);
     if (val === undefined) return undefined;
     items.push(val);
   }
@@ -425,11 +465,15 @@ function parseSimpleScalar(val: string): unknown {
     const s = val.slice(1, -1);
     return s.includes("'") ? undefined : s;
   }
-  if (/[:[\]{}#&*!|>%@`"']/.test(val) || /^[-?](\s|$)/.test(val) || /^0\d/.test(val))
+  if (
+    /[:[\]{}#&*!|>%@`"']/.test(val) ||
+    /^(?:[-?](?:\s|$)|,)/.test(val) ||
+    YAML_CORE_SPECIAL_NUM_RE.test(val)
+  )
     return undefined;
-  if (val === "true") return true;
-  if (val === "false") return false;
-  if (val === "null" || val === "~") return null;
+  if (val === "true" || val === "True" || val === "TRUE") return true;
+  if (val === "false" || val === "False" || val === "FALSE") return false;
+  if (val === "null" || val === "Null" || val === "NULL" || val === "~") return null;
   return DECIMAL_RE.test(val) ? Number(val) : val;
 }
 
@@ -586,7 +630,7 @@ export type ParsedSection = {
   startOffset: number;
   endOffset: number;
 };
-export type ParsedCitationRange = {
+type ParsedCitationRange = {
   startOffset: number;
   endOffset: number;
   startLine: number;
@@ -596,6 +640,7 @@ export type ParsedCitationRange = {
 const SEARCH_STOP_WORDS = new Set("a an and are for in is of or the to".split(" "));
 const MAX_SEARCH_BODY_CHARS = 200_000;
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/gm;
+const CITATIONS_HEADING_HINT_RE = /^#\s+citations[ \t]*$/im;
 const SOURCE_ID_BODY_RE = /\b(src_\d{8}_(?!0+$)\d{4,})\b/g;
 const strVal = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim().length > 0 ? v : undefined;
@@ -603,6 +648,18 @@ const strArr = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 export const frontmatterSingleSourceId = (fm: Record<string, unknown>): string | undefined =>
   isRec(fm.okfh) ? strVal(fm.okfh.source_id) : undefined;
+
+const lazy = <T>(fn: () => T): (() => T) => {
+  let set = false;
+  let val: T;
+  return () => {
+    if (!set) {
+      val = fn();
+      set = true;
+    }
+    return val;
+  };
+};
 
 function buildAnalyzedOkfFile(file: OkfMarkdownFile) {
   const endFence = file.markdown.startsWith("---") ? file.markdown.indexOf("\n---", 3) : -1;
@@ -612,14 +669,14 @@ function buildAnalyzedOkfFile(file: OkfMarkdownFile) {
       ? file.markdown
       : file.markdown.slice(endFence + 4);
   const fm = file.frontmatter.ok ? file.frontmatter.data : undefined;
-  const maskedBody = maskFencedCode(body);
+  const getMaskedBody = lazy(() => maskFencedCode(body));
   const h1 = (s: string) => /^#\s+(.+?)\s*$/m.exec(s)?.[1];
+  const fmTitle = fm ? strVal(fm.title) : undefined;
   const type = fm ? strVal(fm.type) : undefined;
   const description = fm ? strVal(fm.description) : undefined;
   const timestamp = fm ? strVal(fm.timestamp) : undefined;
   const view: OkfDocumentView = {
-    title:
-      (fm ? strVal(fm.title) : undefined) ?? h1(maskedBody) ?? h1(file.markdown) ?? file.conceptId,
+    title: fmTitle ?? h1(getMaskedBody()) ?? h1(file.markdown) ?? file.conceptId,
     ...(type === undefined ? {} : { type }),
     ...(description === undefined ? {} : { description }),
     ...(timestamp === undefined ? {} : { timestamp }),
@@ -629,61 +686,70 @@ function buildAnalyzedOkfFile(file: OkfMarkdownFile) {
     frontmatterOk: file.frontmatter.ok,
   };
 
-  const bodyStartLine = countLinesBefore(
-    file.markdown,
-    body.length === 0 ? file.markdown.length : Math.max(0, file.markdown.length - body.length),
+  const getBodyStartLine = lazy(() =>
+    countLinesBefore(
+      file.markdown,
+      body.length === 0 ? file.markdown.length : Math.max(0, file.markdown.length - body.length),
+    ),
   );
-  const sections = parseSectionsFromMasked(maskedBody, body);
-  const citSec = sections.find(
-    (s) => s.level === 1 && s.heading.trim().toLowerCase() === "citations",
-  );
-  const citationRange: ParsedCitationRange | undefined = citSec && {
-    startOffset: citSec.startOffset,
-    endOffset: citSec.endOffset,
-    startLine: countLinesBefore(body, citSec.startOffset),
-    endLine: countLinesBefore(body, citSec.endOffset),
-  };
-
-  let citationLinks: MarkdownLink[] = [];
-  let citationBareRefs: BareReferenceTarget[] = [];
-  const citationBodySourceIds: Array<{ sourceId: string; line: number }> = [];
-  if (citationRange !== undefined) {
-    const citSlice = maskedBody.slice(citationRange.startOffset, citationRange.endOffset);
-    citationLinks = linksFromMasked(citSlice);
-    citationBareRefs = bareRefsFromMasked(citSlice);
+  const getSections = lazy(() => parseSectionsFromMasked(getMaskedBody(), body));
+  const getCitationRange = lazy((): ParsedCitationRange | undefined => {
+    if (!CITATIONS_HEADING_HINT_RE.test(body)) return undefined;
+    const citSec = getSections().find(
+      (s) => s.level === 1 && s.heading.trim().toLowerCase() === "citations",
+    );
+    return citSec
+      ? {
+          startOffset: citSec.startOffset,
+          endOffset: citSec.endOffset,
+          startLine: countLinesBefore(body, citSec.startOffset),
+          endLine: countLinesBefore(body, citSec.endOffset),
+        }
+      : undefined;
+  });
+  const getBodyLinks = lazy(() => linksFromMasked(getMaskedBody()));
+  const getBareRefs = lazy(() => bareRefsFromMasked(getMaskedBody()));
+  const getCitationData = lazy(() => {
+    const range = getCitationRange();
+    if (range === undefined) {
+      return {
+        links: [] as MarkdownLink[],
+        bareRefs: [] as BareReferenceTarget[],
+        bodySourceIds: [] as Array<{ sourceId: string; line: number }>,
+      };
+    }
+    const citSlice = getMaskedBody().slice(range.startOffset, range.endOffset);
+    const bodySourceIds: Array<{ sourceId: string; line: number }> = [];
     for (const m of citSlice.matchAll(SOURCE_ID_BODY_RE)) {
       if (m[1] !== undefined) {
-        const line = citationRange.startLine + countLinesBefore(citSlice, m.index ?? 0) - 1;
-        citationBodySourceIds.push({ sourceId: m[1], line });
+        bodySourceIds.push({
+          sourceId: m[1],
+          line: range.startLine + countLinesBefore(citSlice, m.index ?? 0) - 1,
+        });
       }
     }
-  }
-
-  const directSet = new Set<string>(view.sourceIds);
-  const singleSrc = fm ? frontmatterSingleSourceId(fm) : undefined;
-  if (singleSrc !== undefined) directSet.add(singleSrc);
-  for (const item of citationBodySourceIds) directSet.add(item.sourceId);
-
-  const titleLower = view.title.toLowerCase();
-  const conceptIdLower = file.conceptId.toLowerCase();
-  const pathLower = file.workspacePath.toLowerCase();
-  const typeLower = (view.type ?? "Unknown").toLowerCase();
-  const descriptionLower = (view.description ?? "").toLowerCase();
-  const tagsLower = view.tags.map((t) => t.toLowerCase());
-  const bodyLower = body.length > MAX_SEARCH_BODY_CHARS ? "" : body.toLowerCase();
-
-  return {
-    view,
-    bodyStartLine,
-    sections,
-    citationRange,
-    bodyLinks: linksFromMasked(maskedBody),
-    bareRefs: bareRefsFromMasked(maskedBody),
-    citationLinks,
-    citationBareRefs,
-    citationBodySourceIds,
-    allDirectSourceIds: [...directSet],
-    tokens: {
+    return {
+      links: linksFromMasked(citSlice),
+      bareRefs: bareRefsFromMasked(citSlice),
+      bodySourceIds,
+    };
+  });
+  const getDirectSourceIds = lazy(() => {
+    const directSet = new Set<string>(view.sourceIds);
+    const singleSrc = fm ? frontmatterSingleSourceId(fm) : undefined;
+    if (singleSrc !== undefined) directSet.add(singleSrc);
+    for (const item of getCitationData().bodySourceIds) directSet.add(item.sourceId);
+    return [...directSet];
+  });
+  const getTokens = lazy(() => {
+    const titleLower = view.title.toLowerCase();
+    const conceptIdLower = file.conceptId.toLowerCase();
+    const pathLower = file.workspacePath.toLowerCase();
+    const typeLower = (view.type ?? "Unknown").toLowerCase();
+    const descriptionLower = (view.description ?? "").toLowerCase();
+    const tagsLower = view.tags.map((t) => t.toLowerCase());
+    const bodyLower = body.length > MAX_SEARCH_BODY_CHARS ? "" : body.toLowerCase();
+    return {
       title: tokenizeFast(titleLower),
       path: tokenizeFast(`${conceptIdLower} ${pathLower}`),
       tags: tokenizeFast(tagsLower.join(" ")),
@@ -696,11 +762,45 @@ function buildAnalyzedOkfFile(file: OkfMarkdownFile) {
       descriptionLower,
       tagsLower,
       bodyLower,
+    };
+  });
+
+  return {
+    view,
+    get bodyStartLine() {
+      return getBodyStartLine();
+    },
+    get sections() {
+      return getSections();
+    },
+    get citationRange() {
+      return getCitationRange();
+    },
+    get bodyLinks() {
+      return getBodyLinks();
+    },
+    get bareRefs() {
+      return getBareRefs();
+    },
+    get citationLinks() {
+      return getCitationData().links;
+    },
+    get citationBareRefs() {
+      return getCitationData().bareRefs;
+    },
+    get citationBodySourceIds() {
+      return getCitationData().bodySourceIds;
+    },
+    get allDirectSourceIds() {
+      return getDirectSourceIds();
+    },
+    get tokens() {
+      return getTokens();
     },
   };
 }
 
-export type AnalyzedOkfFile = ReturnType<typeof buildAnalyzedOkfFile>;
+type AnalyzedOkfFile = ReturnType<typeof buildAnalyzedOkfFile>;
 const analysisCache = new WeakMap<OkfMarkdownFile, AnalyzedOkfFile>();
 
 export function analyzeOkfFile(file: OkfMarkdownFile): AnalyzedOkfFile {
@@ -819,6 +919,117 @@ const fileScanCache = new Map<
   { key: string; file: OkfMarkdownFile; concept: OkfConcept | undefined }
 >();
 
+type DiskFileEntry = {
+  key: string;
+  validUtf8: boolean;
+  markdown: string;
+  frontmatter: MarkdownFrontmatter;
+};
+type DiskHashEntry = { key: string; sha256: string };
+type DiskCachePayload = {
+  v: 1;
+  files: Record<string, DiskFileEntry>;
+  rawHashes: Record<string, DiskHashEntry>;
+};
+
+const isValidDiskFileEntry = (v: unknown): v is DiskFileEntry =>
+  isRec(v) &&
+  typeof v.key === "string" &&
+  typeof v.validUtf8 === "boolean" &&
+  typeof v.markdown === "string" &&
+  isRec(v.frontmatter) &&
+  typeof v.frontmatter.ok === "boolean" &&
+  typeof v.frontmatter.hasFrontmatter === "boolean" &&
+  (v.frontmatter.ok
+    ? isRec(v.frontmatter.data) && typeof v.frontmatter.body === "string"
+    : typeof v.frontmatter.error === "string" && typeof v.frontmatter.message === "string");
+
+export const workspaceDiskCache = {
+  isRacySafe: (nowNs: bigint, st: { mtimeNs: bigint; ctimeNs: bigint }): boolean =>
+    nowNs - st.mtimeNs > RACY_NS && nowNs - st.ctimeNs > RACY_NS,
+  async load(
+    workspaceRoot: string,
+  ): Promise<{ cachePath: string; data: DiskCachePayload } | undefined> {
+    let cachePath: string;
+    try {
+      const res = await safeResolveWorkspacePath(workspaceRoot, ".okfh/cache");
+      if (res.absolutePath !== path.join(res.workspaceRoot, ".okfh", "cache")) return undefined;
+      const st = await lstat(res.absolutePath);
+      if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+      cachePath = path.join(res.absolutePath, "scan-v1.json");
+    } catch {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(await readFile(cachePath, "utf8")) as unknown;
+      if (isRec(parsed) && parsed.v === 1 && isRec(parsed.files) && isRec(parsed.rawHashes)) {
+        return {
+          cachePath,
+          data: {
+            v: 1,
+            files: parsed.files as Record<string, DiskFileEntry>,
+            rawHashes: parsed.rawHashes as Record<string, DiskHashEntry>,
+          },
+        };
+      }
+    } catch {
+      // Missing, unreadable, or corrupt JSON -> silent fallback
+    }
+    return { cachePath, data: { v: 1, files: {}, rawHashes: {} } };
+  },
+  async save(cachePath: string, data: DiskCachePayload): Promise<void> {
+    const tmp = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+    try {
+      await writeFile(tmp, JSON.stringify(data), { encoding: "utf8", flag: "wx" });
+      await rename(tmp, cachePath);
+    } catch {
+      await unlink(tmp).catch(() => {});
+    }
+  },
+};
+
+function buildScannedItem(
+  wikiRoot: WorkspacePathResolution,
+  absolutePath: string,
+  validUtf8: boolean,
+  markdown: string,
+  frontmatter: MarkdownFrontmatter,
+): { file: OkfMarkdownFile; concept: OkfConcept | undefined } {
+  const bundlePath = toPosixRelativePath(wikiRoot.absolutePath, absolutePath);
+  const workspacePath = toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath);
+  const conceptId = bundlePath.slice(0, -3);
+  const isReserved = RESERVED_OKF_FILENAMES.has(path.posix.basename(bundlePath));
+  const file: OkfMarkdownFile = {
+    absolutePath,
+    workspacePath,
+    bundlePath,
+    conceptId,
+    isReserved,
+    markdown,
+    frontmatter,
+    validUtf8,
+  };
+  const { view } = analyzeOkfFile(file);
+  const rawTitle = frontmatter.ok ? strVal(frontmatter.data.title) : undefined;
+  const concept: OkfConcept | undefined =
+    !isReserved && frontmatter.ok && view.type !== undefined
+      ? {
+          id: conceptId,
+          absolutePath,
+          workspacePath,
+          bundlePath,
+          type: view.type,
+          ...(rawTitle === undefined ? {} : { title: rawTitle }),
+          ...(view.description === undefined ? {} : { description: view.description }),
+          ...(view.timestamp === undefined ? {} : { timestamp: view.timestamp }),
+          tags: view.tags,
+          frontmatter: frontmatter.data,
+          body: view.body,
+        }
+      : undefined;
+  return { file, concept };
+}
+
 export async function scanConcepts(
   workspaceRoot: string,
   config: { okf: Pick<WorkspaceConfig["okf"], "bundle_root"> },
@@ -831,19 +1042,42 @@ export async function scanConcepts(
       .map((e) => path.join(e.parentPath, e.name))
       .sort((a, b) => a.localeCompare(b));
     const nowNs = BigInt(Date.now()) * 1_000_000n;
+    let diskCachePromise: ReturnType<typeof workspaceDiskCache.load> | undefined;
+    const getDiskCache = () => {
+      if (diskCachePromise === undefined)
+        diskCachePromise = workspaceDiskCache.load(wikiRoot.workspaceRoot);
+      return diskCachePromise;
+    };
+    let diskDirty = false;
+    const seenWorkspacePaths = new Set<string>();
 
     const items = await Promise.all(
       mdPaths.map(async (absolutePath) => {
         const st = await stat(absolutePath, { bigint: true });
         const statKey = `${wikiRoot.workspaceRoot}\0${wikiRoot.absolutePath}\0${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-        const cached = fileScanCache.get(absolutePath);
-        if (
-          cached?.key === statKey &&
-          nowNs - st.mtimeNs > RACY_NS &&
-          nowNs - st.ctimeNs > RACY_NS
-        ) {
-          return { file: cached.file, concept: cached.concept };
+        const racySafe = workspaceDiskCache.isRacySafe(nowNs, st);
+        const workspacePath = toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath);
+        seenWorkspacePaths.add(workspacePath);
+
+        if (racySafe) {
+          const cached = fileScanCache.get(absolutePath);
+          if (cached?.key === statKey) return { file: cached.file, concept: cached.concept };
+          const disk = await getDiskCache();
+          const diskEntry = disk?.data.files[workspacePath];
+          if (isValidDiskFileEntry(diskEntry) && diskEntry.key === statKey) {
+            const item = buildScannedItem(
+              wikiRoot,
+              absolutePath,
+              diskEntry.validUtf8,
+              diskEntry.markdown,
+              diskEntry.frontmatter,
+            );
+            if (fileScanCache.size > 8192) fileScanCache.clear();
+            fileScanCache.set(absolutePath, { key: statKey, ...item });
+            return item;
+          }
         }
+
         const bytes = await readFile(absolutePath);
         let validUtf8 = true;
         let markdown: string;
@@ -853,44 +1087,41 @@ export async function scanConcepts(
           validUtf8 = false;
           markdown = lenientUtf8.decode(bytes);
         }
-        const bundlePath = toPosixRelativePath(wikiRoot.absolutePath, absolutePath);
-        const workspacePath = toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath);
-        const conceptId = bundlePath.slice(0, -3);
-        const isReserved = RESERVED_OKF_FILENAMES.has(path.posix.basename(bundlePath));
         const frontmatter = parseMarkdownFrontmatter(markdown);
-        const file: OkfMarkdownFile = {
-          absolutePath,
-          workspacePath,
-          bundlePath,
-          conceptId,
-          isReserved,
-          markdown,
-          frontmatter,
-          validUtf8,
-        };
-        const { view } = analyzeOkfFile(file);
-        const rawTitle = frontmatter.ok ? strVal(frontmatter.data.title) : undefined;
-        const concept: OkfConcept | undefined =
-          !isReserved && frontmatter.ok && view.type !== undefined
-            ? {
-                id: conceptId,
-                absolutePath,
-                workspacePath,
-                bundlePath,
-                type: view.type,
-                ...(rawTitle === undefined ? {} : { title: rawTitle }),
-                ...(view.description === undefined ? {} : { description: view.description }),
-                ...(view.timestamp === undefined ? {} : { timestamp: view.timestamp }),
-                tags: view.tags,
-                frontmatter: frontmatter.data,
-                body: view.body,
-              }
-            : undefined;
-        if (fileScanCache.size > 8192) fileScanCache.clear();
-        fileScanCache.set(absolutePath, { key: statKey, file, concept });
-        return { file, concept };
+        const item = buildScannedItem(wikiRoot, absolutePath, validUtf8, markdown, frontmatter);
+        const disk = await getDiskCache();
+        if (racySafe) {
+          if (fileScanCache.size > 8192) fileScanCache.clear();
+          fileScanCache.set(absolutePath, { key: statKey, ...item });
+          if (disk) {
+            if (Object.keys(disk.data.files).length > 8192) disk.data.files = {};
+            disk.data.files[workspacePath] = { key: statKey, validUtf8, markdown, frontmatter };
+            diskDirty = true;
+          }
+        } else {
+          fileScanCache.delete(absolutePath);
+          if (disk && workspacePath in disk.data.files) {
+            delete disk.data.files[workspacePath];
+            diskDirty = true;
+          }
+        }
+        return item;
       }),
     );
+
+    if (diskCachePromise !== undefined) {
+      const disk = await diskCachePromise;
+      if (disk) {
+        const bundlePrefix = `${toPosixRelativePath(wikiRoot.workspaceRoot, wikiRoot.absolutePath)}/`;
+        for (const k of Object.keys(disk.data.files)) {
+          if ((bundlePrefix === "/" || k.startsWith(bundlePrefix)) && !seenWorkspacePaths.has(k)) {
+            delete disk.data.files[k];
+            diskDirty = true;
+          }
+        }
+        if (diskDirty) await workspaceDiskCache.save(disk.cachePath, disk.data);
+      }
+    }
 
     return {
       workspaceRoot: wikiRoot.workspaceRoot,

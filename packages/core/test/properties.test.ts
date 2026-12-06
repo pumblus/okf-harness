@@ -1,4 +1,17 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -7,15 +20,26 @@ import { parse as parseYaml } from "yaml";
 import {
   addSource,
   BROKEN_LINK,
+  buildWorkspaceGraph,
   CONFIG_INVALID,
+  checkCurrencyFromSnapshot,
+  checkLintResult,
+  checkWorkspace,
   createIngestPlan,
   danglingReconciliations,
+  harnessRuntimeVersion,
   initWorkspace,
   isSourceId,
+  type LintIssue,
+  type LintResult,
   lintWorkspace,
   MANIFEST_INVALID,
+  MISSING_INDEX_ENTRY,
   maskFencedCode,
   NON_UTF8_TARGET,
+  OKF_INVALID_FRONTMATTER,
+  OKF_MISSING_FRONTMATTER,
+  OKF_MISSING_TYPE,
   PATH_OUTSIDE_WORKSPACE,
   parseBareReferenceTargets,
   parseHttpUrl,
@@ -23,13 +47,20 @@ import {
   parseMarkdownLinks,
   parseWorkspaceConfig,
   planEvidenceBrief,
+  RECONCILIATION_LEDGER_INVALID,
   RECONCILIATION_LEDGER_PATH_UNSAFE,
+  REFERENCE_SOURCE_MISSING,
   RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
   readSourceManifest,
   readWorkspaceDocument,
+  readWorkspaceStatus,
   reconciliationLedgerPath,
+  recordRuntimePin,
   resolveOkfLinkTarget,
+  SCAN_FAILED,
   SOURCE_ADD_BUSY,
+  SOURCE_HASH_DRIFT,
+  SOURCE_MISSING,
   SourceManagementError,
   type SourceManifestEntry,
   safeResolveWorkspacePath,
@@ -40,7 +71,7 @@ import {
   tokenizeFast,
   WORKSPACE_READ_FAILED,
 } from "../src/index.js";
-import { readWorkspaceSnapshot } from "../src/validation.js";
+import { readWorkspaceSnapshot, type WorkspaceSnapshot } from "../src/validation.js";
 
 async function makeTempRoot(prefix = "okfh-core-prop-"): Promise<string> {
   const dir = await mkdtemp(path.join(tmpdir(), prefix));
@@ -50,9 +81,41 @@ async function makeTempRoot(prefix = "okfh-core-prop-"): Promise<string> {
 
 const safeIdentArb = fc.stringMatching(/^[a-z][a-z0-9_-]{0,12}$/);
 const safeSegArb = fc.stringMatching(/^[a-z0-9][a-z0-9_-]{0,10}$/);
+const sha256Hex = (buf: Buffer | string): string => createHash("sha256").update(buf).digest("hex");
+const permitsWriteBack = (guidance: string[]): boolean =>
+  guidance.some((line) => /write .*back into the (synthesized )?wiki/i.test(line));
+
+function baseConfigYaml(overrides?: {
+  raw_inbox?: string;
+  raw_sources?: string;
+  manifest?: string;
+  runtimeVersion?: string;
+  commentLines?: string[];
+}): string {
+  const comments = (overrides?.commentLines ?? []).map((c) => `# ${c}`).join("\n");
+  const runtimeBlock =
+    overrides?.runtimeVersion === undefined
+      ? ""
+      : `runtime:\n  version: ${JSON.stringify(overrides.runtimeVersion)}\n`;
+  return `${comments ? `${comments}\n` : ""}version: "0.1"
+workspace:
+  name: Prop WS
+  created_at: "2026-04-01T00:00:00.000Z"
+${runtimeBlock}okf:
+  bundle_root: wiki
+  profile: okf-harness-default
+paths:
+  raw_inbox: ${JSON.stringify(overrides?.raw_inbox ?? "raw/inbox")}
+  raw_sources: ${JSON.stringify(overrides?.raw_sources ?? "raw/sources")}
+  wiki_root: wiki
+  manifest: ${JSON.stringify(overrides?.manifest ?? ".okfh/manifest.jsonl")}
+safety:
+  max_files_changed_per_ingest: 20
+`;
+}
 
 describe("@okf-harness/core formal invariants & historical bug properties", () => {
-  it("[I1, edccce8, CE-1] enforces strict realpath containment and blocks symlink escapes & raw source symlinks", async () => {
+  it("[I1, edccce8, CE-1b, P6] enforces realpath containment, blocks raw source symlinks, addSource orphans, and graph symlink escapes", async () => {
     const root = await makeTempRoot();
     const ws = path.join(root, "ws");
     const outside = path.join(root, "outside");
@@ -91,23 +154,106 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
       { numRuns: 30 },
     );
 
-    // CE-1: registered raw source replaced with an intra-workspace symlink must fail lint
-    const srcInput = path.join(root, "note.md");
-    await writeFile(srcInput, "# Original\n", "utf8");
-    const added = await addSource({ workspaceRoot: ws, input: srcInput });
-    const rawAbs = path.join(ws, added.source.path);
-    const decoy = path.join(ws, "raw/inbox/decoy.md");
-    await writeFile(decoy, "# Original\n", "utf8");
-    await rm(rawAbs);
-    await symlink(decoy, rawAbs);
-    const lint = await lintWorkspace(ws);
-    expect(lint.ok).toBe(false);
-    expect(lint.issues).toContainEqual(
-      expect.objectContaining({ code: WORKSPACE_READ_FAILED, path: added.source.path }),
+    // P6 / CE-1b: fuzz intra-workspace raw source symlinks (both file symlink and symlinked parent dir)
+    let caseIdx = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("file-symlink", "parent-dir-symlink"),
+        safeSegArb,
+        fc.string({ minLength: 4, maxLength: 40 }),
+        async (mode, seg, body) => {
+          const subWs = path.join(root, `sym-${++caseIdx}`);
+          await initWorkspace({ workspaceRoot: subWs, name: "Sym WS" });
+          const srcInput = path.join(root, `src-${caseIdx}-${seg}.md`);
+          await writeFile(srcInput, body, "utf8");
+          const added = await addSource({ workspaceRoot: subWs, input: srcInput });
+          const rawAbs = path.join(subWs, added.source.path);
+          const decoyDir = path.join(subWs, "raw/inbox", `decoy-${seg}`);
+          await mkdir(decoyDir, { recursive: true });
+          const decoyFile = path.join(decoyDir, path.basename(rawAbs));
+          await writeFile(decoyFile, body, "utf8");
+
+          if (mode === "file-symlink") {
+            await rm(rawAbs);
+            await symlink(decoyFile, rawAbs);
+          } else {
+            const parentDir = path.dirname(rawAbs);
+            await rm(parentDir, { recursive: true, force: true });
+            await symlink(decoyDir, parentDir);
+          }
+
+          const lint = await lintWorkspace(subWs);
+          expect(lint.ok).toBe(false);
+          expect(lint.issues).toContainEqual(
+            expect.objectContaining({ code: WORKSPACE_READ_FAILED, path: added.source.path }),
+          );
+        },
+      ),
+      { numRuns: 10 },
+    );
+
+    // P6 / edccce8: failed manifest write in addSource rolls back raw file (0 orphans in raw/sources/)
+    let orphanIdx = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        safeSegArb,
+        fc.string({ minLength: 2, maxLength: 30 }),
+        async (name, body) => {
+          const subWs = path.join(root, `orphan-${++orphanIdx}`);
+          await initWorkspace({ workspaceRoot: subWs, name: "Orphan WS" });
+          const srcInput = path.join(root, `in-orphan-${orphanIdx}-${name}.md`);
+          await writeFile(srcInput, body, "utf8");
+          // Point manifest at a symlink escaping workspace after read? Instead replace manifest with a directory
+          // Wait: readSourceManifest fails before commitSource if manifest is a directory; to trigger commitSource failure,
+          // use a read-only manifest file or symlink on a fresh manifest path? Wait: commitSource calls safeResolveWorkspacePath on config.paths.manifest.
+          // Make manifest readable as empty valid JSONL? No, chmod 0o444 makes appendFile fail with EACCES (unless root),
+          // OR point manifest at a symlink to an existing outside file -> readSourceManifest reads it (uses path.join),
+          // then commitSource calls safeResolveWorkspacePath(ws, config.paths.manifest) -> throws WorkspacePathError and rolls back raw file!
+          const outsideMf = path.join(outside, `mf-${orphanIdx}.jsonl`);
+          await writeFile(outsideMf, "", "utf8");
+          const mfPath = path.join(subWs, ".okfh/manifest.jsonl");
+          await rm(mfPath, { force: true });
+          await symlink(outsideMf, mfPath);
+
+          await expect(addSource({ workspaceRoot: subWs, input: srcInput })).rejects.toMatchObject({
+            code: PATH_OUTSIDE_WORKSPACE,
+          });
+          const rawFiles = (
+            await readdir(path.join(subWs, "raw/sources"), { recursive: true, withFileTypes: true })
+          ).filter((e) => e.isFile() && e.name !== "README.md");
+          expect(rawFiles).toEqual([]);
+        },
+      ),
+      { numRuns: 8 },
+    );
+
+    // P6 / edccce8: buildWorkspaceGraph blocks symlink escapes on .okfh/reports and .okfh/backlinks.json
+    let graphIdx = 0;
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom("reports-dir", "backlinks-file"), async (escapeKind) => {
+        const subWs = path.join(root, `graph-${++graphIdx}`);
+        const escapeOut = path.join(outside, `graph-out-${graphIdx}`);
+        await initWorkspace({ workspaceRoot: subWs, name: "Graph Sym WS" });
+        await mkdir(escapeOut, { recursive: true });
+        if (escapeKind === "reports-dir") {
+          await rm(path.join(subWs, ".okfh/reports"), { recursive: true, force: true });
+          await symlink(escapeOut, path.join(subWs, ".okfh/reports"));
+        } else {
+          await symlink(
+            path.join(escapeOut, "escaped-backlinks.json"),
+            path.join(subWs, ".okfh/backlinks.json"),
+          );
+        }
+        await expect(buildWorkspaceGraph({ workspaceRoot: subWs })).rejects.toMatchObject({
+          code: PATH_OUTSIDE_WORKSPACE,
+        });
+        expect(await readdir(escapeOut)).toEqual([]);
+      }),
+      { numRuns: 6 },
     );
   });
 
-  it("[I2, CE-3] keeps resolveOkfLinkTarget closed over bundle paths and rejects all ../ escapes", () => {
+  it("[I4, CE-3] keeps resolveOkfLinkTarget closed over bundle paths and rejects all ../ escapes", () => {
     fc.assert(
       fc.property(
         fc.array(safeSegArb, { minLength: 1, maxLength: 4 }),
@@ -187,36 +333,108 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
     );
   });
 
-  it("[I4] keeps fast-path YAML frontmatter parsing strictly equivalent to yaml.parse", () => {
+  it("[I5, b35a2f4] keeps fast-path YAML frontmatter parsing (including 4-space nested lists & YAML 1.2 keys/numerics) strictly equivalent to yaml.parse", () => {
+    const keyArb = fc.oneof(
+      safeIdentArb,
+      fc.constantFrom(
+        "07",
+        "null",
+        "Null",
+        "NULL",
+        "True",
+        "TRUE",
+        "False",
+        "FALSE",
+        "_meta",
+        "okfh",
+      ),
+    );
     const scalarArb = fc.oneof(
       fc.boolean().map(String),
       fc.integer({ min: -10000, max: 10000 }).map(String),
-      fc.constantFrom("null", "~", '""', "''", '"0123"', "'hello: world'", "0123", "Topic", "v1.2"),
+      fc.constantFrom(
+        "null",
+        "~",
+        "True",
+        "TRUE",
+        "False",
+        "FALSE",
+        "Null",
+        "NULL",
+        "0x10",
+        "0o10",
+        "1e5",
+        "1.e5",
+        "1.",
+        "-1.",
+        "0.",
+        ".5",
+        "-.5",
+        "-0",
+        "-0.0",
+        "-07",
+        "-00",
+        "+1",
+        "+07",
+        "00.5",
+        "-00.5",
+        ",bad",
+        "2026-04-01",
+        "0.1.0",
+        '""',
+        "''",
+        '"0123"',
+        "'hello: world'",
+        "0123",
+        "Topic",
+        "v1.2",
+        "src_20260401_0001",
+      ),
       safeIdentArb,
       fc.string({ maxLength: 25 }).map((s) => JSON.stringify(s)),
     );
-    const lineArb = fc.oneof(
-      fc.tuple(safeIdentArb, scalarArb).map(([k, v]) => `${k}: ${v}`),
+    const blockArb = fc.oneof(
+      fc.tuple(keyArb, scalarArb).map(([k, v]) => `${k}: ${v}`),
       fc
-        .tuple(safeIdentArb, fc.array(scalarArb, { maxLength: 4 }))
+        .tuple(keyArb, fc.array(scalarArb, { maxLength: 4 }))
         .map(([k, vs]) => `${k}: [${vs.join(", ")}]`),
       fc
-        .tuple(safeIdentArb, fc.array(safeIdentArb, { minLength: 1, maxLength: 3 }))
+        .tuple(keyArb, fc.array(scalarArb, { minLength: 1, maxLength: 3 }))
         .map(([k, items]) => `${k}:\n${items.map((it) => `  - ${it}`).join("\n")}`),
-      fc.tuple(safeIdentArb, safeIdentArb, scalarArb).map(([k, sk, sv]) => `${k}:\n  ${sk}: ${sv}`),
+      fc.tuple(keyArb, keyArb, scalarArb).map(([k, sk, sv]) => `${k}:\n  ${sk}: ${sv}`),
+      // 4-space indented scalar lists under 2-space mapping keys (e.g. okfh:\n  sources:\n    - src_...)
+      fc
+        .tuple(
+          keyArb,
+          fc.uniqueArray(keyArb, { minLength: 2, maxLength: 3 }),
+          fc.array(scalarArb, { minLength: 1, maxLength: 4 }),
+          scalarArb,
+          fc.boolean(),
+        )
+        .map(([topKey, subKeys, listItems, siblingVal, includeEmptySub]) => {
+          const [listKey, sibKey, emptyKey] = subKeys;
+          const lines = [
+            `${topKey}:`,
+            `  ${listKey}:`,
+            ...listItems.map((it) => `    - ${it}`),
+            `  ${sibKey}: ${siblingVal}`,
+          ];
+          if (includeEmptySub && emptyKey) lines.push(`  ${emptyKey}:`);
+          return lines.join("\n");
+        }),
     );
 
     fc.assert(
       fc.property(
-        fc.uniqueArray(lineArb, {
+        fc.uniqueArray(blockArb, {
           selector: (l) => l.split(":")[0],
           minLength: 1,
           maxLength: 6,
         }),
         fc.constantFrom("\n", "\r\n"),
         fc.string({ maxLength: 60 }),
-        (lines, eol, body) => {
-          const block = lines.join(eol);
+        (blocks, eol, body) => {
+          const block = blocks.join(eol);
           const md = `---${eol}${block}${eol}---${eol}${body}`;
           const actual = parseMarkdownFrontmatter(md);
           let expectedOk = true;
@@ -237,7 +455,7 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
           }
         },
       ),
-      { numRuns: 200 },
+      { numRuns: 300 },
     );
   });
 
@@ -345,40 +563,161 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
       ),
       { numRuns: 8 },
     );
+
+    // Unreadable target markdown (EACCES) on readWorkspaceDocument fast path wraps as ConceptScanError (SCAN_FAILED)
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const secretAbs = path.join(ws, "wiki/topics/unreadable.md");
+      await writeFile(secretAbs, "---\ntype: Topic\ntitle: Secret\n---\n# Secret\n", "utf8");
+      await chmod(secretAbs, 0o000);
+      try {
+        await expect(
+          readWorkspaceDocument({ workspaceRoot: ws, target: "topics/unreadable" }),
+        ).rejects.toMatchObject({ name: "ConceptScanError", code: SCAN_FAILED });
+      } finally {
+        await chmod(secretAbs, 0o644);
+      }
+    }
   });
 
-  it("[I7, CE-6] keeps reserved index.md/log.md out of concepts, blocks reading log.md, and resolves subdirectory index links", async () => {
+  it("[I7, CE-6, P6] keeps nested index.md/log.md out of concepts, blocks log.md reads, resolves nested index links, and validates EXACT_SEMVER_RE + recordRuntimePin", async () => {
     const root = await makeTempRoot();
     const ws = path.join(root, "ws");
     await initWorkspace({ workspaceRoot: ws, name: "Reserved WS" });
-    await writeFile(path.join(ws, "wiki/log.md"), "# Log\n", "utf8");
 
-    const rootRead = await readWorkspaceDocument({ workspaceRoot: ws, target: "index" });
-    expect(rootRead.indexLinks).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ target: "/topics/index.md", exists: true }),
-        expect.objectContaining({ target: "/references/index.md", exists: true }),
-      ]),
-    );
-    await expect(readWorkspaceDocument({ workspaceRoot: ws, target: "log" })).rejects.toMatchObject(
-      { code: TARGET_NOT_FOUND },
+    // P6 / CE-6 / I7: arbitrary category depths
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          safeSegArb.filter((s) => s !== "index" && s !== "log"),
+          { minLength: 1, maxLength: 3 },
+        ),
+        fc.boolean(),
+        async (dirSegs, poisonReserved) => {
+          const dirRel = dirSegs.join("/");
+          const nestedIndexRel = `${dirRel}/index.md`;
+          const nestedLogRel = `${dirRel}/log.md`;
+          await rm(path.join(ws, "wiki"), { recursive: true, force: true });
+          await mkdir(path.join(ws, "wiki", dirRel), { recursive: true });
+          await writeFile(
+            path.join(ws, "wiki/index.md"),
+            `# Root Index\n\n- [Nested](/${nestedIndexRel})\n- [Log](/${nestedLogRel})\n`,
+            "utf8",
+          );
+          await writeFile(
+            path.join(ws, "wiki", nestedIndexRel),
+            poisonReserved ? "---\ntype: Topic\n---\n# Bad Nested\n" : "# Nested Index\n",
+            "utf8",
+          );
+          await writeFile(path.join(ws, "wiki/log.md"), "# Root Log\n", "utf8");
+          await writeFile(path.join(ws, "wiki", nestedLogRel), "# Nested Log\n", "utf8");
+
+          const scan = await scanConcepts(ws, { okf: { bundle_root: "wiki" } });
+          expect(scan.concepts).toEqual([]);
+
+          const rootRead = await readWorkspaceDocument({ workspaceRoot: ws, target: "index" });
+          expect(rootRead.indexLinks).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ target: `/${nestedIndexRel}`, exists: true }),
+              expect.objectContaining({ target: `/${nestedLogRel}`, exists: false }),
+            ]),
+          );
+          await expect(
+            readWorkspaceDocument({ workspaceRoot: ws, target: "log" }),
+          ).rejects.toMatchObject({ code: TARGET_NOT_FOUND });
+          await expect(
+            readWorkspaceDocument({ workspaceRoot: ws, target: `${dirRel}/log` }),
+          ).rejects.toMatchObject({ code: TARGET_NOT_FOUND });
+
+          const lint = await lintWorkspace(ws);
+          const reservedIssues = lint.issues.filter(
+            (i) => i.code === RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
+          );
+          expect(reservedIssues.length > 0).toBe(poisonReserved);
+        },
+      ),
+      { numRuns: 15 },
     );
 
-    await writeFile(
-      path.join(ws, "wiki/topics/index.md"),
-      "---\ntype: Topic\n---\n# Bad\n",
-      "utf8",
+    // P6 / 1f5f4b7: EXACT_SEMVER_RE valid vs invalid pins + recordRuntimePin comment preservation & idempotence
+    const numPart = fc.integer({ min: 0, max: 99 }).map(String);
+    const prePart = fc.oneof(
+      fc.integer({ min: 0, max: 20 }).map(String),
+      fc.stringMatching(/^[a-z][a-z0-9-]{0,6}$/),
     );
-    const lint = await lintWorkspace(ws);
-    expect(lint.issues).toContainEqual(
-      expect.objectContaining({
-        code: RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
-        path: "wiki/topics/index.md",
+    const validSemverArb = fc
+      .tuple(
+        numPart,
+        numPart,
+        numPart,
+        fc.option(fc.array(prePart, { minLength: 1, maxLength: 2 }).map((a) => `-${a.join(".")}`)),
+        fc.option(
+          fc
+            .array(fc.stringMatching(/^[a-z0-9]{1,5}$/), { minLength: 1, maxLength: 2 })
+            .map((a) => `+${a.join(".")}`),
+        ),
+      )
+      .map(([ma, mi, pa, pre, bld]) => `${ma}.${mi}.${pa}${pre ?? ""}${bld ?? ""}`);
+
+    const invalidSemverArb = fc.oneof(
+      fc.tuple(numPart, numPart, numPart).map(([a, b, c]) => `^${a}.${b}.${c}`),
+      fc.tuple(numPart, numPart, numPart).map(([a, b, c]) => `~${a}.${b}.${c}`),
+      fc.tuple(numPart, numPart, numPart).map(([a, b, c]) => `>=${a}.${b}.${c}`),
+      fc.tuple(numPart, numPart).map(([a, b]) => `0${a}.${b}.0`),
+      fc.tuple(numPart, numPart, numPart).map(([a, b, c]) => `${a}.${b}.${c}-01`),
+      fc.tuple(numPart, numPart).map(([a, b]) => `${a}.${b}`),
+      fc.constantFrom("latest", "next", "", "v1.2.3", "1.2.3-", "1.2.3+", "1.2.3-.."),
+    );
+
+    fc.assert(
+      fc.property(validSemverArb, invalidSemverArb, (goodPin, badPin) => {
+        const okRes = parseWorkspaceConfig(baseConfigYaml({ runtimeVersion: goodPin }));
+        expect(okRes.ok).toBe(true);
+        if (okRes.ok) expect(okRes.config.runtime?.version).toBe(goodPin);
+
+        const badRes = parseWorkspaceConfig(baseConfigYaml({ runtimeVersion: badPin }));
+        expect(badRes.ok).toBe(false);
+        if (!badRes.ok) {
+          expect(badRes.issues).toContainEqual(
+            expect.objectContaining({ code: CONFIG_INVALID, path: "runtime.version" }),
+          );
+        }
       }),
+      { numRuns: 80 },
+    );
+
+    const pinWs = path.join(root, "pin-ws");
+    await initWorkspace({ workspaceRoot: pinWs, name: "Pin WS" });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.stringMatching(/^[a-zA-Z0-9 _.-]{1,30}$/), { minLength: 1, maxLength: 3 }),
+        async (commentTexts) => {
+          const initial = baseConfigYaml({ commentLines: commentTexts });
+          const cfgPath = path.join(pinWs, "okfh.config.yaml");
+          await writeFile(cfgPath, initial, "utf8");
+
+          const dry = await recordRuntimePin(pinWs, { dryRun: true });
+          expect(dry).toEqual({ version: harnessRuntimeVersion, state: "would-record" });
+          expect(await readFile(cfgPath, "utf8")).toBe(initial);
+
+          const first = await recordRuntimePin(pinWs);
+          expect(first).toEqual({ version: harnessRuntimeVersion, state: "recorded" });
+          const afterFirst = await readFile(cfgPath, "utf8");
+          for (const comment of commentTexts) {
+            expect(afterFirst).toContain(`# ${comment}`);
+          }
+          const parsed = parseWorkspaceConfig(afterFirst);
+          expect(parsed.ok && parsed.config.runtime?.version).toBe(harnessRuntimeVersion);
+
+          const second = await recordRuntimePin(pinWs);
+          expect(second).toEqual({ version: harnessRuntimeVersion, state: "already-pinned" });
+          expect(await readFile(cfgPath, "utf8")).toBe(afterFirst);
+        },
+      ),
+      { numRuns: 10 },
     );
   });
 
-  it("[I8, I9, 5a09a3d, b826e70, CE-7, CE-8] validates source IDs (>9999), URLs, unique manifest keys, and safe subpaths", async () => {
+  it("[I8, I9, f021eac, 5a09a3d, b826e70, CE-7, CE-8, P5] validates randomized manifests and enforces createIngestPlan candidate & suggestion invariants", async () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 1000, max: 9999 }),
@@ -399,47 +738,164 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
     const root = await makeTempRoot();
     const ws = path.join(root, "ws");
     await initWorkspace({ workspaceRoot: ws, name: "Manifest WS" });
-    const validSha = "a".repeat(64);
-    const baseRow = {
-      id: "src_20260401_10000",
-      kind: "file",
-      original: "doc.md",
-      path: "raw/sources/2026/04/doc.md",
-      sha256: validSha,
-      added_at: "2026-04-01T00:00:00.000Z",
-    };
+    const mfPath = path.join(ws, ".okfh/manifest.jsonl");
+
+    // P5a: randomized multi-row manifest validation (both valid and fault-injected)
+    const validRowArb = fc.record({
+      seq: fc.integer({ min: 1, max: 150000 }),
+      kind: fc.constantFrom<"file" | "url">("file", "url"),
+      slug: safeSegArb,
+      hasRef: fc.boolean(),
+      refSlug: safeSegArb,
+      shaChar: fc.constantFrom("a", "b", "c", "d", "0", "9"),
+    });
+    const badUrlArb = fc.oneof(
+      safeSegArb,
+      safeSegArb.map((s) => `file:///${s}`),
+      safeSegArb.map((s) => `ftp://example.com/${s}`),
+      safeSegArb.map((s) => `javascript:${s}`),
+    );
 
     await fc.assert(
       fc.asyncProperty(
+        fc.uniqueArray(validRowArb, { selector: (r) => r.seq, minLength: 2, maxLength: 5 }),
         fc.constantFrom(
-          // duplicate ID
-          [baseRow, { ...baseRow, path: "raw/sources/2026/04/doc-2.md" }],
-          // duplicate path
-          [baseRow, { ...baseRow, id: "src_20260401_10001" }],
-          // unsafe path traversal
-          [{ ...baseRow, path: "raw/sources/../../etc/passwd" }],
-          // unsafe reference_concept
-          [{ ...baseRow, reference_concept: "wiki/topics/not-a-ref.md" }],
-          [{ ...baseRow, reference_concept: "wiki/references/../topics/escape.md" }],
-          // CE-8: invalid URL on kind: "url"
-          [{ ...baseRow, kind: "url", original: "not-a-valid-url" }],
-          [{ ...baseRow, kind: "url", original: "file:///etc/passwd" }],
+          "valid",
+          "dup-id",
+          "dup-path",
+          "bad-path-traversal",
+          "bad-ref-dir",
+          "bad-ref-traversal",
+          "bad-ref-ext",
+          "bad-url",
         ),
-        async (rows) => {
-          await writeFile(
-            path.join(ws, ".okfh/manifest.jsonl"),
-            `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`,
-            "utf8",
-          );
+        badUrlArb,
+        async (specs, mode, badUrl) => {
+          const rows: Record<string, unknown>[] = specs.map((s, idx) => ({
+            id: `src_20260401_${String(s.seq).padStart(4, "0")}`,
+            kind: s.kind,
+            original: s.kind === "url" ? `https://example.com/${s.slug}` : `${s.slug}-${idx}.md`,
+            path: `raw/sources/2026/04/${s.slug}-${idx}.md`,
+            sha256: s.shaChar.repeat(64),
+            added_at: "2026-04-01T00:00:00.000Z",
+            ...(s.hasRef ? { reference_concept: `wiki/references/${s.refSlug}-${idx}.md` } : {}),
+          }));
+          const first = rows[0] as Record<string, unknown>;
+          const second = rows[1] as Record<string, unknown>;
+
+          if (mode === "dup-id") second.id = first.id;
+          else if (mode === "dup-path") second.path = first.path;
+          else if (mode === "bad-path-traversal") first.path = "raw/sources/../../escape.md";
+          else if (mode === "bad-ref-dir") first.reference_concept = "wiki/topics/wrong.md";
+          else if (mode === "bad-ref-traversal")
+            first.reference_concept = "wiki/references/../topics/escape.md";
+          else if (mode === "bad-ref-ext") first.reference_concept = "wiki/references/no-ext.txt";
+          else if (mode === "bad-url") {
+            first.kind = "url";
+            first.original = badUrl;
+          }
+
+          await writeFile(mfPath, `${rows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
           const manifest = await readSourceManifest(ws);
-          expect(manifest.issues.length).toBeGreaterThan(0);
-          expect(manifest.issues[0]?.code).toBe(MANIFEST_INVALID);
-          await expect(
-            createIngestPlan({ workspaceRoot: ws, source: baseRow.id }),
-          ).rejects.toMatchObject({ code: MANIFEST_INVALID });
+          if (mode === "valid") {
+            expect(manifest.issues).toEqual([]);
+            expect(manifest.entries).toHaveLength(rows.length);
+          } else {
+            expect(manifest.issues.length).toBeGreaterThan(0);
+            expect(manifest.issues.every((i) => i.code === MANIFEST_INVALID)).toBe(true);
+            await expect(
+              createIngestPlan({ workspaceRoot: ws, source: String(first.id) }),
+            ).rejects.toMatchObject({ code: MANIFEST_INVALID });
+          }
         },
       ),
-      { numRuns: 10 },
+      { numRuns: 30 },
+    );
+
+    // P5b / f021eac: createIngestPlan candidate limit <= 5, zero Reference candidates, suggestedNewConcept suppression
+    const planWs = path.join(root, "plan-ws");
+    await initWorkspace({ workspaceRoot: planWs, name: "Plan WS" });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[a-z]{4,8}$/),
+        fc.integer({ min: 0, max: 8 }),
+        fc.integer({ min: 1, max: 3 }),
+        fc.constantFrom("none", "valid-at-suggested", "broken-fm-at-suggested"),
+        async (topicWord, matchingTopicCount, refCount, suggestedCollision) => {
+          await rm(path.join(planWs, "wiki"), { recursive: true, force: true });
+          await mkdir(path.join(planWs, "wiki/topics"), { recursive: true });
+          await mkdir(path.join(planWs, "wiki/references"), { recursive: true });
+
+          const srcRow: SourceManifestEntry = {
+            id: "src_20260401_0001",
+            kind: "file",
+            original: `${topicWord}.md`,
+            path: `raw/sources/2026/04/${topicWord}.md`,
+            sha256: "a".repeat(64),
+            added_at: "2026-04-01T00:00:00.000Z",
+            title: topicWord,
+          };
+          await writeFile(
+            path.join(planWs, ".okfh/manifest.jsonl"),
+            `${JSON.stringify(srcRow)}\n`,
+            "utf8",
+          );
+
+          for (let i = 0; i < matchingTopicCount; i += 1) {
+            await writeFile(
+              path.join(planWs, `wiki/topics/note-${i}.md`),
+              `---\ntype: Topic\ntitle: ${topicWord} Note ${i}\n---\n# Overview\nBody.\n`,
+              "utf8",
+            );
+          }
+          for (let i = 0; i < refCount; i += 1) {
+            await writeFile(
+              path.join(planWs, `wiki/references/ref-${i}.md`),
+              `---\ntype: Reference\ntitle: ${topicWord} Ref ${i}\n---\n# Ref\n`,
+              "utf8",
+            );
+            // Also a Reference-typed concept living under wiki/topics/
+            await writeFile(
+              path.join(planWs, `wiki/topics/typed-ref-${i}.md`),
+              `---\ntype: Reference\ntitle: ${topicWord} Typed Ref ${i}\n---\n# Ref\n`,
+              "utf8",
+            );
+          }
+
+          const suggestedPath = `wiki/topics/${safeSlug(topicWord) || srcRow.id}.md`;
+          if (suggestedCollision === "valid-at-suggested") {
+            await writeFile(
+              path.join(planWs, suggestedPath),
+              `---\ntype: Topic\ntitle: Unrelated Title\n---\n# Body\n`,
+              "utf8",
+            );
+          } else if (suggestedCollision === "broken-fm-at-suggested") {
+            await writeFile(
+              path.join(planWs, suggestedPath),
+              "---\ntitle: [broken\n---\n# Body\n",
+              "utf8",
+            );
+          }
+
+          const plan = await createIngestPlan({ workspaceRoot: planWs, source: srcRow.id });
+          expect(plan.candidateConcepts.length).toBeLessThanOrEqual(5);
+          for (const cand of plan.candidateConcepts) {
+            expect(cand.id.startsWith("references/")).toBe(false);
+            expect(cand.type.trim().toLowerCase()).not.toBe("reference");
+          }
+          const expectNoSuggestion =
+            plan.candidateConcepts.length > 0 || suggestedCollision !== "none";
+          if (expectNoSuggestion) {
+            expect(plan.suggestedNewConcept).toBeUndefined();
+          } else {
+            expect(plan.suggestedNewConcept).toMatchObject({
+              type: "Topic",
+              path: suggestedPath,
+            });
+          }
+        },
+      ),
+      { numRuns: 20 },
     );
   });
 
@@ -477,7 +933,6 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
           }
           const manifest = await readSourceManifest(ws);
           expect(manifest.issues).toEqual([]);
-          // Re-adding first payload from a different filename must reuse
           const dupPath = path.join(root, "dup-copy.md");
           await writeFile(dupPath, payloads[0] as string, "utf8");
           const firstSuccessIdx = outcomes.findIndex((o) => o.status === "fulfilled");
@@ -491,18 +946,44 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
     );
   });
 
-  it("[I11, I12, eb56752, dc36143] computes suspected revision edges accurately and never falsely seals currency on errors", () => {
+  it("[I11, I12, I13, eb56752, dc36143, fd328b0, P3] enforces tri-state check partition, currency seal soundness, corrupt config/missing manifest status, and raw/ ledger guard", async () => {
+    // Pure P3a: I11 danglingReconciliations + I12 checkLintResult + I13 checkCurrencyFromSnapshot
+    const okfCodeArb = fc.constantFrom(
+      OKF_MISSING_FRONTMATTER,
+      OKF_INVALID_FRONTMATTER,
+      OKF_MISSING_TYPE,
+      RESERVED_FILE_HAS_CONCEPT_FRONTMATTER,
+    );
+    const harnessErrCodeArb = fc.constantFrom(
+      SOURCE_HASH_DRIFT,
+      SOURCE_MISSING,
+      WORKSPACE_READ_FAILED,
+      REFERENCE_SOURCE_MISSING,
+      MANIFEST_INVALID,
+      RECONCILIATION_LEDGER_INVALID,
+      CONFIG_INVALID,
+    );
+    const harnessWarnCodeArb = fc.constantFrom(
+      BROKEN_LINK,
+      MISSING_INDEX_ENTRY,
+      "UNREGISTERED_RAW_SOURCE",
+    );
+
     fc.assert(
       fc.property(
+        fc.array(okfCodeArb, { maxLength: 3 }),
+        fc.array(harnessErrCodeArb, { maxLength: 3 }),
+        fc.array(harnessWarnCodeArb, { maxLength: 3 }),
         fc.array(
           fc.record({
             original: fc.constantFrom("a.md", "b.md", "c.md"),
             hashChar: fc.constantFrom("1", "2", "3", "4"),
+            promoted: fc.boolean(),
           }),
-          { minLength: 1, maxLength: 12 },
+          { minLength: 1, maxLength: 10 },
         ),
-        fc.boolean(),
-        (specs, ackAll) => {
+        fc.constantFrom("none", "all", "half"),
+        (okfCodes, errCodes, warnCodes, specs, ackMode) => {
           const entries: SourceManifestEntry[] = specs.map((s, idx) => ({
             id: `src_20260401_${String(idx + 1).padStart(4, "0")}`,
             kind: "file",
@@ -511,120 +992,402 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
             sha256: s.hashChar.repeat(64),
             added_at: "2026-04-01T00:00:00.000Z",
           }));
-          const rawDangling = danglingReconciliations(entries, []);
-          for (const edge of rawDangling) {
-            const prior = entries.find((e) => e.id === edge.priorSourceId);
-            const rev = entries.find((e) => e.id === edge.revisionSourceId);
-            expect(prior?.original).toBe(rev?.original);
-            expect(prior?.sha256).not.toBe(rev?.sha256);
-            expect(entries.filter((e) => e.original === edge.original).at(-1)?.id).toBe(
-              edge.revisionSourceId,
-            );
-          }
-          if (ackAll) {
-            const acks = rawDangling.map((e) => ({
-              prior_source_id: e.priorSourceId,
-              revision_source_id: e.revisionSourceId,
-              note: "reviewed",
-            }));
-            expect(danglingReconciliations(entries, acks)).toEqual([]);
+          const rawEdges = danglingReconciliations(entries, []);
+          const acks =
+            ackMode === "none"
+              ? []
+              : (ackMode === "all"
+                  ? rawEdges
+                  : rawEdges.slice(0, Math.floor(rawEdges.length / 2))
+                ).map((e) => ({
+                  prior_source_id: e.priorSourceId,
+                  revision_source_id: e.revisionSourceId,
+                  note: "reviewed",
+                }));
+          const dangling = danglingReconciliations(entries, acks);
+
+          const refMap = new Map<string, string[]>();
+          specs.forEach((s, idx) => {
+            if (s.promoted) {
+              const id = (entries[idx] as SourceManifestEntry).id;
+              refMap.set(id, [`wiki/references/r-${idx}.md`]);
+            }
+          });
+
+          const issues: LintIssue[] = [
+            ...okfCodes.map((code): LintIssue => ({ code, severity: "error", message: code })),
+            ...errCodes.map((code): LintIssue => ({ code, severity: "error", message: code })),
+            ...warnCodes.map((code): LintIssue => ({ code, severity: "warning", message: code })),
+          ];
+          const lint: LintResult = {
+            ok: issues.every((i) => i.severity !== "error"),
+            issues,
+          };
+          const snapshot = {
+            workspaceRoot: "/tmp/synth",
+            config: undefined,
+            bundleRoot: "wiki",
+            files: [],
+            concepts: [],
+            conceptCount: 0,
+            referencePathsBySource: refMap,
+            referenceLinks: [],
+            referenceIssues: [],
+            manifestEntries: entries,
+            manifestIssues: [],
+            ledgerIssues: [],
+            issues: [],
+            dangling,
+          } as unknown as WorkspaceSnapshot;
+
+          const currency = checkCurrencyFromSnapshot(snapshot, lint);
+          const check = checkLintResult(lint, currency);
+
+          // I12 tri-state partition
+          const expectedStatus =
+            okfCodes.length > 0
+              ? "blocked"
+              : errCodes.length === 0 && warnCodes.length === 0
+                ? "ready"
+                : "needs_attention";
+          expect(check.status).toBe(expectedStatus);
+          expect(check.okfConformance.ok).toBe(okfCodes.length === 0);
+          expect(check.harnessLint.ok).toBe(errCodes.length === 0 && warnCodes.length === 0);
+
+          // I13 currency seal soundness
+          const allErrors = okfCodes.length + errCodes.length;
+          const promotedDangling = dangling.filter(
+            (e) => refMap.has(e.priorSourceId) || refMap.has(e.revisionSourceId),
+          );
+          expect(currency.promotedSources).toBe(refMap.size);
+          expect(currency.diagnostics).toHaveLength(allErrors);
+          expect(currency.sealed).toBe(allErrors === 0 && promotedDangling.length === 0);
+          if (allErrors > 0) {
+            expect(currency.dangling).toEqual([]);
+          } else {
+            expect(currency.dangling).toHaveLength(promotedDangling.length);
           }
         },
       ),
       { numRuns: 150 },
     );
 
-    // Unsafe ledger path inside immutable raw_sources or raw_inbox must throw
-    for (const badManifest of ["raw/sources/manifest.jsonl", "raw/inbox/sub/manifest.jsonl"]) {
-      const parsed = parseWorkspaceConfig(
-        `version: "0.1"\nworkspace:\n  name: T\n  created_at: "2026-01-01T00:00:00Z"\nokf:\n  bundle_root: wiki\n  profile: p\npaths:\n  raw_inbox: raw/inbox\n  raw_sources: raw/sources\n  wiki_root: wiki\n  manifest: ${badManifest}\nsafety:\n  max_files_changed_per_ingest: 20\n`,
-      );
-      expect(parsed.ok).toBe(true);
-      if (parsed.ok) {
-        expect(() => reconciliationLedgerPath(parsed.config)).toThrowError(
-          expect.objectContaining({ code: RECONCILIATION_LEDGER_PATH_UNSAFE }),
-        );
-      }
-    }
-  });
+    // Pure P3b / dc36143: randomized paths.{raw_sources, raw_inbox, manifest} ledger guard
+    const pathArb = fc.array(safeSegArb, { minLength: 1, maxLength: 3 }).map((s) => s.join("/"));
+    fc.assert(
+      fc.property(
+        pathArb,
+        pathArb,
+        fc.oneof(
+          pathArb.map((p) => `${p}/manifest.jsonl`),
+          fc.constant("manifest.jsonl"),
+        ),
+        fc.constantFrom("free", "under-sources", "under-inbox"),
+        (rawSources, rawInbox, baseManifest, placement) => {
+          const manifest =
+            placement === "under-sources"
+              ? `${rawSources}/sub/manifest.jsonl`
+              : placement === "under-inbox"
+                ? `${rawInbox}/manifest.jsonl`
+                : baseManifest;
+          const parsed = parseWorkspaceConfig(
+            baseConfigYaml({ raw_sources: rawSources, raw_inbox: rawInbox, manifest }),
+          );
+          expect(parsed.ok).toBe(true);
+          if (!parsed.ok) return;
+          const dir = path.posix.dirname(manifest);
+          const ledger = dir === "." ? "reconciliation.jsonl" : `${dir}/reconciliation.jsonl`;
+          const isUnsafe =
+            ledger === rawSources ||
+            ledger.startsWith(`${rawSources}/`) ||
+            ledger === rawInbox ||
+            ledger.startsWith(`${rawInbox}/`);
+          if (isUnsafe) {
+            expect(() => reconciliationLedgerPath(parsed.config)).toThrowError(
+              expect.objectContaining({ code: RECONCILIATION_LEDGER_PATH_UNSAFE }),
+            );
+          } else {
+            expect(reconciliationLedgerPath(parsed.config)).toBe(ledger);
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
 
-  it("[I13, I14, 0f89da4, 409c77c, 56006e1, 8e5a484, CE-9] seals all 1-hop, 2-hop, and # Citations direct consumers before slicing top-3 evidence", async () => {
+    // FS P3c / eb56752: corrupt config keeps initialized:true & currency.sealed:false; missing manifest fails currency
     const root = await makeTempRoot();
     const ws = path.join(root, "ws");
-    await initWorkspace({ workspaceRoot: ws, name: "Seal Prop WS" });
+    await initWorkspace({ workspaceRoot: ws, name: "Status WS" });
+    const origCfg = await readFile(path.join(ws, "okfh.config.yaml"), "utf8");
+    const origMf = await readFile(path.join(ws, ".okfh/manifest.jsonl"), "utf8");
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.oneof(
+          fc.constantFrom("version: 999\n", "okf:\n  bundle_root: [unterminated\n", "{}\n"),
+          fc.string({ maxLength: 40 }).map((s) => `bad: ${JSON.stringify(s)}\n`),
+        ),
+        async (corruptCfg) => {
+          await writeFile(path.join(ws, "okfh.config.yaml"), corruptCfg, "utf8");
+          const status = await readWorkspaceStatus(ws);
+          expect(status.initialized).toBe(true);
+          expect(status.check.currency.sealed).toBe(false);
+          expect(status.check.currency.diagnostics).toContainEqual(
+            expect.objectContaining({ code: CONFIG_INVALID }),
+          );
+        },
+      ),
+      { numRuns: 12 },
+    );
+
+    await writeFile(path.join(ws, "okfh.config.yaml"), origCfg, "utf8");
+    await rm(path.join(ws, ".okfh/manifest.jsonl"), { force: true });
+    const missingMfCheck = await checkWorkspace(ws);
+    expect(missingMfCheck.currency.sealed).toBe(false);
+    expect(missingMfCheck.currency.diagnostics).toContainEqual(
+      expect.objectContaining({ code: MANIFEST_INVALID }),
+    );
+    await writeFile(path.join(ws, ".okfh/manifest.jsonl"), origMf, "utf8");
+  });
+
+  it("[I14, 0f89da4, 409c77c, 56006e1, 8e5a484, CE-9, P4] seals randomized 0/1/2-hop DAG consumers before top-3 slicing and discovers nested bundles under corrupt config", async () => {
+    const root = await makeTempRoot();
+    const ws = path.join(root, "ws");
+    await initWorkspace({ workspaceRoot: ws, name: "DAG Seal WS" });
 
     const goodFile = path.join(root, "good.md");
     const badFile = path.join(root, "bad.md");
-    await writeFile(goodFile, "# Good Alpha\n", "utf8");
-    await writeFile(badFile, "# Bad Alpha\n", "utf8");
+    await writeFile(goodFile, "# Good Anchor\n", "utf8");
+    await writeFile(badFile, "# Bad Anchor\n", "utf8");
     const goodSrc = (await addSource({ workspaceRoot: ws, input: goodFile })).source;
     const badSrc = (await addSource({ workspaceRoot: ws, input: badFile })).source;
+    const badSrcAbs = path.join(ws, badSrc.path);
+    const origBadBytes = await readFile(badSrcAbs);
 
-    // Tamper with badSrc bytes on disk -> SOURCE_HASH_DRIFT
-    await writeFile(path.join(ws, badSrc.path), "# Tampered Alpha!\n", "utf8");
+    // P4a: randomized DAG sealing (0/1/2-hop sealed, 3-hop & healthy survive, pre-top-3 filtering)
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("drift", "missing"),
+        fc.integer({ min: 0, max: 5 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        async (
+          damageMode,
+          healthyCount,
+          includeTwoHop,
+          includeFmBlockList,
+          includeBodyDirect,
+          includeThreeHop,
+        ) => {
+          if (damageMode === "drift") {
+            await writeFile(badSrcAbs, "# Tampered Bytes!\n", "utf8");
+          } else {
+            await rm(badSrcAbs, { force: true });
+          }
 
-    // 4 sealed high-scoring pages (reference, 2-hop topic, okfh.sources topic, CE-9 # Citations body src_id topic)
-    await writeFile(
-      path.join(ws, "wiki/references/bad-ref.md"),
-      `---\ntype: Reference\ntitle: Alpha Exact\nokfh:\n  source_id: ${badSrc.id}\n---\n# Summary\nAlpha exact.\n`,
-      "utf8",
+          await rm(path.join(ws, "wiki"), { recursive: true, force: true });
+          await mkdir(path.join(ws, "wiki/references"), { recursive: true });
+          await mkdir(path.join(ws, "wiki/topics"), { recursive: true });
+          await writeFile(path.join(ws, "wiki/index.md"), "# Index\n", "utf8");
+
+          const expectedSealed: string[] = ["references/bad-ref"];
+          // 0-hop reference
+          await writeFile(
+            path.join(ws, "wiki/references/bad-ref.md"),
+            `---\ntype: Reference\ntitle: Zorbex Exact\nokfh:\n  source_id: ${badSrc.id}\n---\n# Summary\nZorbex exact.\n`,
+            "utf8",
+          );
+          // 1-hop frontmatter okfh.sources (flow array or 4-space block list)
+          expectedSealed.push("topics/fm-direct");
+          const fmSources = includeFmBlockList
+            ? `okfh:\n  sources:\n    - ${badSrc.id}`
+            : `okfh:\n  sources: [${badSrc.id}]`;
+          await writeFile(
+            path.join(ws, "wiki/topics/fm-direct.md"),
+            `---\ntype: Topic\ntitle: Zorbex FM Direct\n${fmSources}\n---\n# Summary\nZorbex.\n`,
+            "utf8",
+          );
+          // 1-hop # Citations body direct src_id (CE-9)
+          if (includeBodyDirect) {
+            expectedSealed.push("topics/body-direct");
+            await writeFile(
+              path.join(ws, "wiki/topics/body-direct.md"),
+              `---\ntype: Topic\ntitle: Zorbex Body Direct\n---\n# Summary\nZorbex.\n\n# Citations\n- ${badSrc.id}\n`,
+              "utf8",
+            );
+          }
+          // 2-hop topic citing 0-hop reference
+          if (includeTwoHop) {
+            expectedSealed.push("topics/two-hop");
+            await writeFile(
+              path.join(ws, "wiki/topics/two-hop.md"),
+              `---\ntype: Topic\ntitle: Zorbex Two Hop\n---\n# Summary\nZorbex.\n\n# Citations\n- [Bad Ref](/references/bad-ref.md)\n`,
+              "utf8",
+            );
+          }
+
+          const expectedHealthy: string[] = [];
+          // 3-hop topic citing 2-hop topic (must NOT be sealed!)
+          if (includeTwoHop && includeThreeHop) {
+            expectedHealthy.push("topics/three-hop");
+            await writeFile(
+              path.join(ws, "wiki/topics/three-hop.md"),
+              `---\ntype: Topic\ntitle: Healthy Three Hop\n---\n# Overview\nMentions zorbex indirectly.\n\n# Citations\n- /topics/two-hop.md\n`,
+              "utf8",
+            );
+          }
+          // Lower-scoring healthy concepts
+          for (let i = 1; i <= healthyCount; i += 1) {
+            expectedHealthy.push(`topics/healthy-${i}`);
+            await writeFile(
+              path.join(ws, `wiki/topics/healthy-${i}.md`),
+              `---\ntype: Topic\ntitle: Healthy Note ${i}\nokfh:\n  sources:\n    - ${goodSrc.id}\n---\n# Overview\nMentions zorbex safely ${i}.\n`,
+              "utf8",
+            );
+          }
+
+          const brief = await planEvidenceBrief({ workspaceRoot: ws, question: "zorbex" });
+          const sealSet = new Set(brief.seals.flatMap((s) => s.sealed));
+          const returnedIds = new Set([
+            ...brief.evidence.map((e) => e.conceptId),
+            ...brief.candidates.map((c) => c.conceptId),
+          ]);
+
+          for (const id of expectedSealed) {
+            expect(sealSet.has(id)).toBe(true);
+            expect(returnedIds.has(id)).toBe(false);
+          }
+          for (const id of expectedHealthy) {
+            expect(sealSet.has(id)).toBe(false);
+          }
+          expect(brief.evidence.length).toBe(Math.min(3, expectedHealthy.length));
+          expect(returnedIds.size).toBe(expectedHealthy.length);
+        },
+      ),
+      { numRuns: 15 },
     );
-    await writeFile(
-      path.join(ws, "wiki/topics/two-hop.md"),
-      `---\ntype: Topic\ntitle: Alpha Two Hop\n---\n# Summary\nAlpha.\n\n# Citations\n- [Bad Ref](/references/bad-ref.md)\n`,
-      "utf8",
-    );
-    await writeFile(
-      path.join(ws, "wiki/topics/fm-direct.md"),
-      `---\ntype: Topic\ntitle: Alpha Frontmatter Direct\nokfh:\n  sources: [${badSrc.id}]\n---\n# Summary\nAlpha.\n`,
-      "utf8",
-    );
-    await writeFile(
-      path.join(ws, "wiki/topics/body-direct.md"),
-      `---\ntype: Topic\ntitle: Alpha Body Direct\n---\n# Summary\nAlpha.\n\n# Citations\n- ${badSrc.id}\n`,
-      "utf8",
-    );
+    await writeFile(badSrcAbs, origBadBytes);
 
-    // 3 healthy lower-scoring pages that MUST survive after the 4 higher-scoring pages are sealed (409c77c)
-    for (let i = 1; i <= 3; i += 1) {
-      await writeFile(
-        path.join(ws, `wiki/topics/healthy-${i}.md`),
-        `---\ntype: Topic\ntitle: Healthy Note ${i}\nokfh:\n  sources: [${goodSrc.id}]\n---\n# Overview\nMentions alpha safely ${i}.\n`,
-        "utf8",
-      );
-    }
+    // P4b / 56006e1 + 8e5a484: corrupt config hiding bundle_root with arbitrary nested container/bundle dirs
+    let nestedIdx = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        safeSegArb.filter((s) => s !== "raw" && s !== "node_modules"),
+        safeSegArb.filter((s) => s !== "raw" && s !== "node_modules"),
+        fc.integer({ min: 1, max: 4 }),
+        async (container, bundle, conceptCount) => {
+          const nWs = path.join(root, `corrupt-nested-${++nestedIdx}`);
+          await mkdir(path.join(nWs, container, bundle, "topics"), { recursive: true });
+          await mkdir(path.join(nWs, container, bundle, "references"), { recursive: true });
+          await writeFile(
+            path.join(nWs, "okfh.config.yaml"),
+            "okf:\n  bundle_root: [bad\n",
+            "utf8",
+          );
+          await writeFile(path.join(nWs, container, "index.md"), "# Outer\n", "utf8");
+          await writeFile(path.join(nWs, container, bundle, "index.md"), "# Bundle\n", "utf8");
+          await writeFile(
+            path.join(nWs, container, bundle, "topics/index.md"),
+            "# Topics\n",
+            "utf8",
+          );
+          await writeFile(
+            path.join(nWs, container, bundle, "references/index.md"),
+            "# Refs\n",
+            "utf8",
+          );
+          for (let i = 0; i < conceptCount; i += 1) {
+            await writeFile(
+              path.join(nWs, container, bundle, `topics/c-${i}.md`),
+              `---\ntype: Topic\ntitle: Concept ${i}\n---\n# Body\nAlpha.\n`,
+              "utf8",
+            );
+          }
 
-    const brief = await planEvidenceBrief({ workspaceRoot: ws, question: "alpha" });
-    const returnedIds = [
-      ...brief.evidence.map((e) => e.conceptId),
-      ...brief.candidates.map((c) => c.conceptId),
-    ];
-    for (const forbidden of [
-      "references/bad-ref",
-      "topics/two-hop",
-      "topics/fm-direct",
-      "topics/body-direct",
-    ]) {
-      expect(returnedIds).not.toContain(forbidden);
-      expect(brief.seals.flatMap((s) => s.sealed)).toContain(forbidden);
-    }
-    expect(brief.evidence.map((e) => e.conceptId)).toEqual([
-      "topics/healthy-1",
-      "topics/healthy-2",
-      "topics/healthy-3",
-    ]);
-
-    // 56006e1 + 8e5a484: corrupt okfh.config.yaml hiding bundle_root -> must still discover wiki/ and seal ALL concepts
-    const origCfg = await readFile(path.join(ws, "okfh.config.yaml"), "utf8");
-    await writeFile(path.join(ws, "okfh.config.yaml"), "version: 999\n", "utf8");
-    const unanchoredBrief = await planEvidenceBrief({ workspaceRoot: ws, question: "alpha" });
-    expect(unanchoredBrief.evidence).toEqual([]);
-    expect(unanchoredBrief.seals[0]?.code).toBe(CONFIG_INVALID);
-    expect(unanchoredBrief.seals[0]?.sealed.length).toBe(7);
-    await writeFile(path.join(ws, "okfh.config.yaml"), origCfg, "utf8");
+          const brief = await planEvidenceBrief({ workspaceRoot: nWs, question: "alpha" });
+          expect(brief.evidence).toEqual([]);
+          expect(brief.seals[0]?.code).toBe(CONFIG_INVALID);
+          expect(brief.seals[0]?.sealed).toHaveLength(conceptCount);
+        },
+      ),
+      { numRuns: 10 },
+    );
   });
 
-  it("[I15, I16, I17, d0fadfd, CE-11] clamps arbitrary search limits, enforces evidence char budgets, and single-quotes continuation cues", async () => {
+  it("[I15, 3ce080a, afe9839, P2] enforces the write-back gate across matched/sealed/truncated/unanchored briefs and keeps 0-anchor concepts clean", async () => {
+    const root = await makeTempRoot();
+    const ws = path.join(root, "ws");
+    await initWorkspace({ workspaceRoot: ws, name: "WriteBack WS" });
+    const srcIn = path.join(root, "src.md");
+    await writeFile(srcIn, "# Source\n", "utf8");
+    const added = await addSource({ workspaceRoot: ws, input: srcIn });
+    const rawAbs = path.join(ws, added.source.path);
+    const origRaw = await readFile(rawAbs);
+    const origCfg = await readFile(path.join(ws, "okfh.config.yaml"), "utf8");
+    const origMf = await readFile(path.join(ws, ".okfh/manifest.jsonl"), "utf8");
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("none", "config", "manifest"),
+        fc.boolean(),
+        fc.stringMatching(/^[a-z]{5,9}$/),
+        async (hasMatch, isSealed, maxCharsTruncated, unanchoredMode, hasCitations, token) => {
+          await writeFile(path.join(ws, "okfh.config.yaml"), origCfg, "utf8");
+          await writeFile(path.join(ws, ".okfh/manifest.jsonl"), origMf, "utf8");
+          await writeFile(rawAbs, isSealed ? "# Tampered!\n" : origRaw);
+
+          const topicBody = `---\ntype: Topic\ntitle: ${hasMatch ? `Topic ${token}` : "Unrelated Page"}${hasCitations ? `\nokfh:\n  sources:\n    - ${added.source.id}` : ""}\n---\n# Overview\n\n${hasMatch ? `${token} `.repeat(30) : "Nothing relevant here."}\n`;
+          await writeFile(path.join(ws, "wiki/topics/page.md"), topicBody, "utf8");
+          await writeFile(
+            path.join(ws, "wiki/index.md"),
+            "# Index\n\n- [Page](/topics/page.md)\n",
+            "utf8",
+          );
+
+          if (unanchoredMode === "config") {
+            await writeFile(path.join(ws, "okfh.config.yaml"), "version: 999\n", "utf8");
+          } else if (unanchoredMode === "manifest") {
+            await writeFile(path.join(ws, ".okfh/manifest.jsonl"), "not-json\n", "utf8");
+          }
+
+          const brief = await planEvidenceBrief({
+            workspaceRoot: ws,
+            question: token,
+            ...(maxCharsTruncated ? { maxChars: 24 } : {}),
+          });
+
+          let preSealTotalMatches = 0;
+          if (unanchoredMode === "none") {
+            const snap = await readWorkspaceSnapshot(ws);
+            preSealTotalMatches = searchWorkspaceFromSnapshot(
+              snap,
+              { query: token },
+              new Set(),
+            ).totalMatches;
+          }
+
+          expect(permitsWriteBack(brief.guidance)).toBe(
+            unanchoredMode === "none" && preSealTotalMatches === 0,
+          );
+
+          // afe9839: 0-anchor valid concept has zero harness lint findings and zero seals
+          if (unanchoredMode === "none" && !isSealed && !hasCitations) {
+            const check = await checkWorkspace(ws);
+            expect(check.harnessLint.ok).toBe(true);
+            expect(brief.seals).toEqual([]);
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("[I16, d0fadfd, CE-11] clamps arbitrary search limits, enforces evidence char budgets, and single-quotes continuation cues", async () => {
     const root = await makeTempRoot("okfh quote' $`ws-");
     const ws = path.join(root, "sub 'dir");
     await initWorkspace({ workspaceRoot: ws, name: "Budget WS" });
@@ -680,6 +1443,102 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
       }),
       { numRuns: 15 },
     );
+  });
+
+  it("[I17, c1ded36, P1] guarantees racy-safe stat cache coherence (in-memory & disk) under sub-25ms same-size overwrites and corrupt/absent cache dirs", async () => {
+    const root = await makeTempRoot();
+    const ws = path.join(root, "ws");
+    await initWorkspace({ workspaceRoot: ws, name: "Racy Cache WS" });
+
+    const srcIn = path.join(root, "racy-src.md");
+    await writeFile(srcIn, "aaaa1111bbbb2222", "utf8");
+    const added = await addSource({ workspaceRoot: ws, input: srcIn });
+    const rawAbs = path.join(ws, added.source.path);
+    const topicAbs = path.join(ws, "wiki/topics/racy.md");
+    const cacheFile = path.join(ws, ".okfh/cache/scan-v1.json");
+    const cfg = { okf: { bundle_root: "wiki" } };
+
+    // P1a: equal-length distinct overwrites within <25ms (plus preserved mtime) never return stale AST or SHA-256
+    const equalLenPairArb = fc
+      .tuple(fc.stringMatching(/^[a-z0-9]{12}$/), fc.stringMatching(/^[a-z0-9]{12}$/), fc.boolean())
+      .filter(([a, b]) => a !== b);
+
+    await fc.assert(
+      fc.asyncProperty(equalLenPairArb, async ([tok1, tok2, preserveMtime]) => {
+        const doc1 = `---\ntype: Topic\ntitle: T-${tok1}\n---\n# Body\n${tok1}\n`;
+        const doc2 = `---\ntype: Topic\ntitle: T-${tok2}\n---\n# Body\n${tok2}\n`;
+        expect(Buffer.byteLength(doc1)).toBe(Buffer.byteLength(doc2));
+
+        await writeFile(topicAbs, doc1, "utf8");
+        const st1 = await stat(topicAbs);
+        const scan1 = await scanConcepts(ws, cfg);
+        expect(scan1.concepts.find((c) => c.id === "topics/racy")?.title).toBe(`T-${tok1}`);
+
+        await writeFile(topicAbs, doc2, "utf8");
+        if (preserveMtime) await utimes(topicAbs, st1.atime, st1.mtime);
+        const scan2 = await scanConcepts(ws, cfg);
+        expect(scan2.concepts.find((c) => c.id === "topics/racy")?.title).toBe(`T-${tok2}`);
+
+        // Raw source equal-size overwrite within <25ms -> SOURCE_HASH_DRIFT iff sha256(disk) !== entry.sha256
+        const raw1 = `raw-${tok1}`;
+        const raw2 = `raw-${tok2}`;
+        expect(Buffer.byteLength(raw1)).toBe(Buffer.byteLength(raw2));
+        await writeFile(rawAbs, raw1, "utf8");
+        const rSt1 = await stat(rawAbs);
+        const lint1 = await lintWorkspace(ws);
+        expect(lint1.issues.some((i) => i.code === SOURCE_HASH_DRIFT)).toBe(
+          sha256Hex(raw1) !== added.source.sha256,
+        );
+
+        // Restore exact registered bytes (same length as raw1/raw2 = 16 bytes) and verify drift clears immediately
+        await writeFile(rawAbs, "aaaa1111bbbb2222", "utf8");
+        if (preserveMtime) await utimes(rawAbs, rSt1.atime, rSt1.mtime);
+        const lintClean = await lintWorkspace(ws);
+        expect(lintClean.issues.some((i) => i.code === SOURCE_HASH_DRIFT)).toBe(false);
+
+        await writeFile(rawAbs, raw2, "utf8");
+        if (preserveMtime) await utimes(rawAbs, rSt1.atime, rSt1.mtime);
+        const lint2 = await lintWorkspace(ws);
+        expect(lint2.issues.some((i) => i.code === SOURCE_HASH_DRIFT)).toBe(
+          sha256Hex(raw2) !== added.source.sha256,
+        );
+      }),
+      { numRuns: 15 },
+    );
+
+    // P1b: persistent disk cache populates only after >25ms settle, falls back on corrupt JSON, and never creates .okfh/cache when absent
+    await writeFile(topicAbs, "---\ntype: Topic\ntitle: Settled\n---\n# Body\nsettled\n", "utf8");
+    await writeFile(rawAbs, "aaaa1111bbbb2222", "utf8");
+    await new Promise((r) => setTimeout(r, 40));
+
+    await scanConcepts(ws, cfg);
+    await lintWorkspace(ws);
+    const diskRaw = JSON.parse(await readFile(cacheFile, "utf8")) as {
+      v: number;
+      files: Record<string, unknown>;
+      rawHashes: Record<string, unknown>;
+    };
+    expect(diskRaw.v).toBe(1);
+    expect(diskRaw.files["wiki/topics/racy.md"]).toBeDefined();
+    expect(diskRaw.rawHashes[added.source.path]).toBeDefined();
+
+    // Corrupt disk cache fallback across arbitrary strings
+    await fc.assert(
+      fc.asyncProperty(fc.string({ maxLength: 80 }), async (corruptJson) => {
+        await writeFile(cacheFile, corruptJson, "utf8");
+        const scan = await scanConcepts(ws, cfg);
+        expect(scan.concepts.find((c) => c.id === "topics/racy")?.title).toBe("Settled");
+        const lint = await lintWorkspace(ws);
+        expect(lint.issues.some((i) => i.code === SOURCE_HASH_DRIFT)).toBe(false);
+      }),
+      { numRuns: 12 },
+    );
+
+    // Absent .okfh/cache directory must NEVER be created by scanConcepts or lintWorkspace
+    await rm(path.join(ws, ".okfh/cache"), { recursive: true, force: true });
+    await scanConcepts(ws, cfg);
+    await lintWorkspace(ws);
+    await expect(access(path.join(ws, ".okfh/cache"))).rejects.toThrow();
   });
 
   it("satisfies algebraic properties on tokenizeFast, safeSlug, and parseHttpUrl", () => {

@@ -27,7 +27,7 @@ export const WORKSPACE_READ_FAILED = "WORKSPACE_READ_FAILED" as const;
 export const WORKSPACE_NOT_FOUND = "WORKSPACE_NOT_FOUND" as const;
 
 export type ReferenceSourceLink = { sourceId: string; referencePath: string };
-export type LineageIssue = {
+type ErrorIssue = {
   code: string;
   severity: "error";
   message: string;
@@ -45,7 +45,7 @@ export type LintIssue = {
 };
 export type LintResult = { ok: boolean; issues: LintIssue[] };
 
-const errIssue = (code: string, p: string, message: string, line?: number): LineageIssue => ({
+const errIssue = (code: string, p: string, message: string, line?: number): ErrorIssue => ({
   code,
   severity: "error",
   path: p,
@@ -75,11 +75,11 @@ export async function readWorkspaceSnapshot(workspaceRootInput: string) {
       conceptCount: 0,
       referencePathsBySource: new Map() as ReadonlyMap<string, string[]>,
       referenceLinks: [] as ReferenceSourceLink[],
-      referenceIssues: [] as LineageIssue[],
+      referenceIssues: [] as ErrorIssue[],
       manifestEntries: [] as SourceManifestEntry[],
       manifestIssues: [] as SourceManifestIssue[],
       ledgerIssues: [] as ReconciliationLedgerIssue[],
-      issues: cfgRes.issues.map((i): LineageIssue => ({ ...i, severity: "error" })),
+      issues: cfgRes.issues.map((i): ErrorIssue => ({ ...i, severity: "error" })),
       dangling: [] as ReconciliationEdge[],
     };
   }
@@ -121,7 +121,7 @@ export async function readWorkspaceSnapshot(workspaceRootInput: string) {
   const manifest = manifestRead.ok ? manifestRead.value : { entries: [], issues: [] };
   const ledger = ledgerRead.ok ? ledgerRead.value : { entries: [], issues: [] };
   const referenceLinks: ReferenceSourceLink[] = [];
-  const referenceIssues: LineageIssue[] = [];
+  const referenceIssues: ErrorIssue[] = [];
   const referencePathsBySource = new Map<string, string[]>();
 
   if (scan && manifestRead.ok && manifest.issues.length === 0) {
@@ -185,7 +185,7 @@ async function tryRead<T>(
   defaultCode: string,
   fallback: string,
   mapCode?: (err: unknown) => string,
-): Promise<{ ok: true; value: T } | { ok: false; issue: LineageIssue }> {
+): Promise<{ ok: true; value: T } | { ok: false; issue: ErrorIssue }> {
   try {
     return { ok: true, value: await fn() };
   } catch (e) {
@@ -194,7 +194,6 @@ async function tryRead<T>(
   }
 }
 
-const RACY_NS = 25_000_000n;
 const rawHashCache = new Map<string, { key: string; sha256: string }>();
 
 export const lintWorkspace = async (workspaceRoot: string): Promise<LintResult> =>
@@ -224,7 +223,7 @@ export async function lintWorkspaceFromSnapshot(snapshot: WorkspaceSnapshot): Pr
         ]
       : [];
 
-  const toErr = (i: { code: string; message: string; path: string; line: number }): LineageIssue =>
+  const toErr = (i: { code: string; message: string; path: string; line: number }): ErrorIssue =>
     errIssue(i.code, i.path, i.message, i.line);
   const issues = [
     ...snapshot.files.flatMap(lintMarkdownFile),
@@ -242,6 +241,13 @@ async function lintRegisteredSources(
   entries: SourceManifestEntry[],
 ): Promise<LintIssue[]> {
   const nowNs = BigInt(Date.now()) * 1_000_000n;
+  let diskCachePromise: ReturnType<typeof okf.workspaceDiskCache.load> | undefined;
+  const getDiskCache = () => {
+    if (diskCachePromise === undefined)
+      diskCachePromise = okf.workspaceDiskCache.load(workspaceRoot);
+    return diskCachePromise;
+  };
+  let diskDirty = false;
   const nested = await Promise.all(
     entries.map(async (entry): Promise<LintIssue[]> => {
       let abs: string;
@@ -268,17 +274,48 @@ async function lintRegisteredSources(
       if (st.isSymbolicLink() || !st.isFile()) return [readFailed(entry.path)];
 
       const statKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-      const cached = rawHashCache.get(abs);
-      let actual: string;
-      if (cached?.key === statKey && nowNs - st.mtimeNs > RACY_NS && nowNs - st.ctimeNs > RACY_NS) {
-        actual = cached.sha256;
-      } else {
+      const racySafe = okf.workspaceDiskCache.isRacySafe(nowNs, st);
+      let actual: string | undefined;
+      if (racySafe) {
+        const cached = rawHashCache.get(abs);
+        if (cached?.key === statKey) {
+          actual = cached.sha256;
+        } else {
+          const disk = await getDiskCache();
+          const diskEntry = disk?.data.rawHashes[entry.path];
+          if (
+            diskEntry &&
+            typeof diskEntry.key === "string" &&
+            typeof diskEntry.sha256 === "string" &&
+            diskEntry.key === statKey
+          ) {
+            actual = diskEntry.sha256;
+            if (rawHashCache.size > 4096) rawHashCache.clear();
+            rawHashCache.set(abs, { key: statKey, sha256: actual });
+          }
+        }
+      }
+      if (actual === undefined) {
         try {
           actual = createHash("sha256")
             .update(await readFile(abs))
             .digest("hex");
-          if (rawHashCache.size > 4096) rawHashCache.clear();
-          rawHashCache.set(abs, { key: statKey, sha256: actual });
+          const disk = await getDiskCache();
+          if (racySafe) {
+            if (rawHashCache.size > 4096) rawHashCache.clear();
+            rawHashCache.set(abs, { key: statKey, sha256: actual });
+            if (disk) {
+              if (Object.keys(disk.data.rawHashes).length > 4096) disk.data.rawHashes = {};
+              disk.data.rawHashes[entry.path] = { key: statKey, sha256: actual };
+              diskDirty = true;
+            }
+          } else {
+            rawHashCache.delete(abs);
+            if (disk && entry.path in disk.data.rawHashes) {
+              delete disk.data.rawHashes[entry.path];
+              diskDirty = true;
+            }
+          }
         } catch {
           return [readFailed(entry.path)];
         }
@@ -287,6 +324,10 @@ async function lintRegisteredSources(
       return actual === entry.sha256 ? [] : [errIssue(SOURCE_HASH_DRIFT, entry.path, msg)];
     }),
   );
+  if (diskDirty && diskCachePromise !== undefined) {
+    const disk = await diskCachePromise;
+    if (disk) await okf.workspaceDiskCache.save(disk.cachePath, disk.data);
+  }
   return nested.flat();
 }
 
@@ -380,7 +421,6 @@ export type CheckStatus = "ready" | "needs_attention" | "blocked";
 export type HarnessPriority = "high" | "medium" | "low";
 export type CheckCurrency = ReturnType<typeof checkCurrencyFromSnapshot>;
 export type CheckResult = ReturnType<typeof checkLintResult>;
-export type CheckPipelineResult = { lint: LintResult; check: CheckResult };
 
 const OKF_CODES = new Set<string>([
   OKF_MISSING_FRONTMATTER,
@@ -396,7 +436,9 @@ const HIGH_CODES = new Set<string>([
   src.RECONCILIATION_LEDGER_INVALID,
 ]);
 
-export async function runCheckPipeline(snapshot: WorkspaceSnapshot): Promise<CheckPipelineResult> {
+export async function runCheckPipeline(
+  snapshot: WorkspaceSnapshot,
+): Promise<{ lint: LintResult; check: CheckResult }> {
   const lint = await lintWorkspaceFromSnapshot(snapshot);
   return { lint, check: checkLintResult(lint, checkCurrencyFromSnapshot(snapshot, lint)) };
 }
@@ -452,7 +494,16 @@ export type InitWorkspaceOptions = {
 export type WorkspacePlanFile = { path: string; contents: string };
 export type WorkspacePlan = ReturnType<typeof createWorkspacePlan>;
 export type InitWorkspaceResult = Awaited<ReturnType<typeof initWorkspace>>;
-export type WorkspaceStatus = Awaited<ReturnType<typeof readWorkspaceStatus>>;
+export type WorkspaceStatus = {
+  workspaceRoot: string;
+  initialized: boolean;
+  name?: string;
+  wikiFiles: number;
+  concepts: number;
+  lint: LintResult;
+  check: CheckResult;
+  warnings: WorkspaceWarning[];
+};
 
 export class WorkspaceResolutionError extends Error {
   readonly code = WORKSPACE_NOT_FOUND;
@@ -531,7 +582,7 @@ export async function initWorkspace(options: InitWorkspaceOptions) {
   };
 }
 
-export async function readWorkspaceStatus(workspaceRootInput: string) {
+export async function readWorkspaceStatus(workspaceRootInput: string): Promise<WorkspaceStatus> {
   const workspaceRoot = path.resolve(workspaceRootInput);
   const snapshot = await readWorkspaceSnapshot(workspaceRoot);
   const { lint, check } = await runCheckPipeline(snapshot);
@@ -544,7 +595,6 @@ export async function readWorkspaceStatus(workspaceRootInput: string) {
     return {
       workspaceRoot,
       initialized,
-      ...({} as { name?: string }),
       wikiFiles: 0,
       concepts: 0,
       lint,
@@ -555,7 +605,7 @@ export async function readWorkspaceStatus(workspaceRootInput: string) {
   return {
     workspaceRoot,
     initialized: true,
-    name: snapshot.config.workspace.name as string | undefined,
+    name: snapshot.config.workspace.name,
     wikiFiles: snapshot.files.length,
     concepts: snapshot.conceptCount,
     lint,

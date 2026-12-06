@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildWorkspaceGraphData,
   checkWorkspace,
@@ -23,15 +23,16 @@ describe("one workspace snapshot per entry point", () => {
   beforeEach(() => {
     mockedScanConcepts.mockClear();
   });
-  afterEach(() => {
-    expect(mockedScanConcepts).toHaveBeenCalledTimes(1);
+
+  it("readWorkspaceDocument uses single-file fast path without full scanConcepts", async () => {
+    await readWorkspaceDocument({
+      workspaceRoot: await copyValidWorkspace(),
+      target: "topics/llm-wiki",
+    });
+    expect(mockedScanConcepts).toHaveBeenCalledTimes(0);
   });
 
   it.each([
-    [
-      "readWorkspaceDocument",
-      (ws: string) => readWorkspaceDocument({ workspaceRoot: ws, target: "topics/llm-wiki" }),
-    ],
     ["searchWorkspace", (ws: string) => searchWorkspace({ workspaceRoot: ws, query: "LLM Wiki" })],
     ["buildWorkspaceGraphData", (ws: string) => buildWorkspaceGraphData({ workspaceRoot: ws })],
     [
@@ -43,5 +44,6 @@ describe("one workspace snapshot per entry point", () => {
     ["lintWorkspace", (ws: string) => lintWorkspace(ws)],
   ] as const)("%s scans once", async (_name, run) => {
     await run(await copyValidWorkspace());
+    expect(mockedScanConcepts).toHaveBeenCalledTimes(1);
   });
 });

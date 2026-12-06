@@ -10,7 +10,7 @@ import * as okf from "./okf.js";
 export const MANIFEST_INVALID = "MANIFEST_INVALID" as const;
 export const SOURCE_ADD_BUSY = "SOURCE_ADD_BUSY" as const;
 export const SOURCE_REGISTRATION_FAILED = "SOURCE_REGISTRATION_FAILED" as const;
-export const SOURCE_INPUT_NOT_FOUND = "SOURCE_INPUT_NOT_FOUND" as const;
+const SOURCE_INPUT_NOT_FOUND = "SOURCE_INPUT_NOT_FOUND" as const;
 export const SOURCE_INPUT_UNSUPPORTED = "SOURCE_INPUT_UNSUPPORTED" as const;
 export const SOURCE_NOT_REGISTERED = "SOURCE_NOT_REGISTERED" as const;
 export const RECONCILIATION_EDGE_UNKNOWN = "RECONCILIATION_EDGE_UNKNOWN" as const;
@@ -22,7 +22,7 @@ const SOURCE_ID_RE = /^src_\d{8}_(?!0+$)\d{4,}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 export type SourceKind = "file" | "url";
-export type JsonlRow =
+type JsonlRow =
   | { ok: true; line: number; value: unknown }
   | { ok: false; line: number; message: string };
 export type SourceManifestEntry = {
@@ -76,7 +76,7 @@ export class SourceManagementError extends Error {
 const srcErr = (code: string, msg: string, ws?: string) => new SourceManagementError(msg, code, ws);
 export const isSourceId = (v: string): boolean => SOURCE_ID_RE.test(v);
 
-export async function readJsonlRows(absolutePath: string): Promise<JsonlRow[]> {
+async function readJsonlRows(absolutePath: string): Promise<JsonlRow[]> {
   const rows: JsonlRow[] = [];
   const lines = (await readFile(absolutePath, "utf8")).split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
@@ -103,12 +103,12 @@ export const safeSlug = (input: string): string =>
     .slice(0, 80)
     .replace(/-+$/g, "");
 
-export const titleFromFilename = (filename: string): string => {
+const titleFromFilename = (filename: string): string => {
   const ext = path.extname(filename);
   const stem = ext.length > 0 ? filename.slice(0, -ext.length) : filename;
   return stem.trim().length > 0 ? stem : filename;
 };
-export const titleFromUrl = (url: URL): string =>
+const titleFromUrl = (url: URL): string =>
   url.pathname.split("/").filter(Boolean).at(-1) || url.hostname;
 
 export function parseHttpUrl(input: string): URL | undefined {
@@ -575,9 +575,28 @@ export async function readReconciliationLedger(
 }
 
 export type CreateIngestPlanOptions = { workspaceRoot: string; source: string };
-export type IngestPlanResult = Awaited<ReturnType<typeof createIngestPlan>>;
-export type IngestPlanCandidateConcept = IngestPlanResult["candidateConcepts"][number];
-export type IngestPlanSuggestedNewConcept = NonNullable<IngestPlanResult["suggestedNewConcept"]>;
+export type IngestPlanCandidateConcept = {
+  id: string;
+  path: string;
+  type: string;
+  title?: string;
+  reason: string;
+};
+export type IngestPlanSuggestedNewConcept = {
+  type: "Topic";
+  title: string;
+  path: string;
+  reason: string;
+};
+export type IngestPlanResult = {
+  workspaceRoot: string;
+  source: SourceManifestEntry;
+  recommendedReferencePath: string;
+  candidateConcepts: IngestPlanCandidateConcept[];
+  suggestedNewConcept?: IngestPlanSuggestedNewConcept;
+  nextStep: string;
+  checklist: string[];
+};
 
 const INGEST_STOP = new Set("raw sources source http https www com org net".split(" "));
 const metaTokens = (vals: string[]): Set<string> =>
@@ -591,7 +610,9 @@ const metaTokens = (vals: string[]): Set<string> =>
       .filter((t) => t.length >= 3 && !INGEST_STOP.has(t)),
   );
 
-export async function createIngestPlan(options: CreateIngestPlanOptions) {
+export async function createIngestPlan(
+  options: CreateIngestPlanOptions,
+): Promise<IngestPlanResult> {
   const workspaceRoot = path.resolve(options.workspaceRoot);
   const config = await okf.loadWorkspaceConfig(workspaceRoot);
   const manifest = await readSourceManifest(workspaceRoot, config);
@@ -636,13 +657,12 @@ export async function createIngestPlan(options: CreateIngestPlanOptions) {
         {
           rank: (same ? 1000 : 0) + matches.length,
           candidate: {
-            ...({} as { title?: string }),
             id: c.id,
             path: c.workspacePath,
             type: c.type,
             ...(c.title === undefined ? {} : { title: c.title }),
             reason: reasons.join("; "),
-          },
+          } as IngestPlanCandidateConcept,
         },
       ];
     })
@@ -669,7 +689,6 @@ export async function createIngestPlan(options: CreateIngestPlanOptions) {
       : `Read ${source.path}, create or update ${recommendedReferencePath}, then update only affected content pages.`;
 
   return {
-    ...({} as { suggestedNewConcept?: NonNullable<typeof suggestedNewConcept> }),
     workspaceRoot,
     source,
     recommendedReferencePath,

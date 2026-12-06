@@ -1,8 +1,9 @@
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { TextDecoder } from "node:util";
 import type { OkfMarkdownFile, ParsedSection } from "./okf.js";
 import * as okf from "./okf.js";
-import { MANIFEST_INVALID, type SourceManifestEntry } from "./sources.js";
+import { MANIFEST_INVALID, readSourceManifest, type SourceManifestEntry } from "./sources.js";
 import type { CheckResult, HarnessPriority, LintIssue, WorkspaceSnapshot } from "./validation.js";
 import * as val from "./validation.js";
 
@@ -209,11 +210,11 @@ function countOccurrencesBounded(input: string, needle: string, cap: number): nu
   return count;
 }
 
-export const INVALID_TARGET = "INVALID_TARGET" as const;
+const INVALID_TARGET = "INVALID_TARGET" as const;
 export const TARGET_NOT_FOUND = "TARGET_NOT_FOUND" as const;
-export const AMBIGUOUS_SECTION = "AMBIGUOUS_SECTION" as const;
+const AMBIGUOUS_SECTION = "AMBIGUOUS_SECTION" as const;
 export const READ_LIMIT_EXCEEDED = "READ_LIMIT_EXCEEDED" as const;
-export const NON_MARKDOWN_TARGET = "NON_MARKDOWN_TARGET" as const;
+const NON_MARKDOWN_TARGET = "NON_MARKDOWN_TARGET" as const;
 export const NON_UTF8_TARGET = "NON_UTF8_TARGET" as const;
 
 export type ReadWorkspaceErrorCode =
@@ -270,18 +271,96 @@ export type ReadContent = {
   returnedChars: number;
   truncated: boolean;
 };
+export type ReadMetadata = {
+  title: string;
+  type: string;
+  tags: string[];
+  description?: string;
+  timestamp?: string;
+};
 export type ReadWorkspaceResult = Awaited<ReturnType<typeof readWorkspaceDocumentFromSnapshot>>;
 export type ReadTarget = ReadWorkspaceResult["target"];
-export type ReadMetadata = ReadWorkspaceResult["metadata"];
 export type ReadLink = ReadWorkspaceResult["links"][number];
 
 const DEFAULT_PREVIEW_CHARS = 12_000;
 const MAX_FULL_CHARS = 100_000;
+const RESERVED_READ_NAMES = new Set(["index.md", "log.md"]);
+const readFatalUtf8 = new TextDecoder("utf-8", { fatal: true });
 
 export async function readWorkspaceDocument(options: ReadWorkspaceOptions) {
-  const snapshot = await val.readWorkspaceSnapshot(path.resolve(options.workspaceRoot));
-  val.assertSnapshotReadable(snapshot);
-  return readWorkspaceDocumentFromSnapshot(snapshot, options);
+  const workspaceRoot = path.resolve(options.workspaceRoot);
+  const cfgRes = await okf.readWorkspaceConfig(workspaceRoot);
+  if (!cfgRes.ok) throw new okf.WorkspaceConfigError(cfgRes.issues);
+  const config = cfgRes.config;
+
+  let wikiRoot: okf.WorkspacePathResolution;
+  let dirEntries: import("node:fs").Dirent<string>[];
+  try {
+    wikiRoot = await okf.safeResolveWorkspacePath(workspaceRoot, config.okf.bundle_root);
+    dirEntries = await readdir(wikiRoot.absolutePath, { recursive: true, withFileTypes: true });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "Could not scan OKF wiki.";
+    throw new okf.ConceptScanError(msg, { wikiRoot: config.okf.bundle_root });
+  }
+
+  const mdEntries = dirEntries
+    .filter((e) => e.isFile() && e.name.endsWith(".md"))
+    .map((e) => {
+      const absolutePath = path.join(e.parentPath, e.name);
+      const bundlePath = okf.toPosixRelativePath(wikiRoot.absolutePath, absolutePath);
+      const workspacePath = okf.toPosixRelativePath(wikiRoot.workspaceRoot, absolutePath);
+      return {
+        absolutePath,
+        workspacePath,
+        bundlePath,
+        conceptId: bundlePath.slice(0, -3),
+        isReserved: RESERVED_READ_NAMES.has(path.posix.basename(bundlePath)),
+      };
+    })
+    .sort((a, b) => a.bundlePath.localeCompare(b.bundlePath));
+
+  const targetMeta = resolveReadTarget(mdEntries, options.target);
+  const resolvedTarget = await okf.safeResolveWorkspacePath(
+    workspaceRoot,
+    targetMeta.workspacePath,
+  );
+  const [bytes, manifestEntries] = await Promise.all([
+    readFile(resolvedTarget.absolutePath).catch((error) => {
+      const msg = error instanceof Error ? error.message : "Could not scan OKF wiki.";
+      throw new okf.ConceptScanError(msg, { wikiRoot: config.okf.bundle_root });
+    }),
+    readSourceManifest(workspaceRoot, config).then(
+      (m) => m.entries,
+      () => [] as SourceManifestEntry[],
+    ),
+  ]);
+  let markdown: string;
+  try {
+    markdown = readFatalUtf8.decode(bytes);
+  } catch {
+    throw readErr(NON_UTF8_TARGET, "Read target is not valid UTF-8 markdown.", {
+      path: targetMeta.workspacePath,
+    });
+  }
+  const file: OkfMarkdownFile = {
+    ...targetMeta,
+    absolutePath: resolvedTarget.absolutePath,
+    markdown,
+    frontmatter: okf.parseMarkdownFrontmatter(markdown),
+    validUtf8: true,
+  };
+  const conceptIds = new Set(mdEntries.filter((f) => !f.isReserved).map((f) => f.conceptId));
+  const readableIds = new Set(
+    mdEntries.filter((f) => path.posix.basename(f.bundlePath) !== "log.md").map((f) => f.conceptId),
+  );
+  return buildReadDocumentResult(
+    workspaceRoot,
+    file,
+    conceptIds,
+    readableIds,
+    new Map(manifestEntries.map((e) => [e.id, e])),
+    options,
+  );
 }
 
 export async function readWorkspaceDocumentFromSnapshot(
@@ -294,13 +373,30 @@ export async function readWorkspaceDocumentFromSnapshot(
       path: file.workspacePath,
     });
   }
-  const sourceEntries = new Map(snapshot.manifestEntries.map((e) => [e.id, e]));
   const conceptIds = new Set(snapshot.files.filter((f) => !f.isReserved).map((f) => f.conceptId));
   const readableIds = new Set(
     snapshot.files
       .filter((f) => path.posix.basename(f.bundlePath) !== "log.md")
       .map((f) => f.conceptId),
   );
+  return buildReadDocumentResult(
+    snapshot.workspaceRoot,
+    file,
+    conceptIds,
+    readableIds,
+    new Map(snapshot.manifestEntries.map((e) => [e.id, e])),
+    options,
+  );
+}
+
+function buildReadDocumentResult(
+  workspaceRoot: string,
+  file: OkfMarkdownFile,
+  conceptIds: Set<string>,
+  readableIds: Set<string>,
+  sourceEntries: Map<string, SourceManifestEntry>,
+  options: ReadWorkspaceTargetOptions,
+) {
   const analyzed = okf.analyzeOkfFile(file);
   const { view, sections, citationRange } = analyzed;
 
@@ -330,8 +426,7 @@ export async function readWorkspaceDocumentFromSnapshot(
   const frontmatter: ReadFrontmatter = file.frontmatter.ok
     ? { ok: true, data: file.frontmatter.data }
     : { ok: false, error: file.frontmatter.error, message: file.frontmatter.message };
-  const metadata = {
-    ...({} as { description?: string; timestamp?: string }),
+  const metadata: ReadMetadata = {
     title: view.title,
     type: view.frontmatterOk ? (view.type ?? "Reserved") : "Unknown",
     tags: view.tags,
@@ -340,7 +435,7 @@ export async function readWorkspaceDocumentFromSnapshot(
   };
 
   return {
-    workspaceRoot: snapshot.workspaceRoot,
+    workspaceRoot,
     target: {
       input: options.target,
       conceptId: file.conceptId,
@@ -443,7 +538,9 @@ function buildCitations(
   return { citations, citationIssues };
 }
 
-function resolveReadTarget(files: OkfMarkdownFile[], targetInput: string): OkfMarkdownFile {
+function resolveReadTarget<
+  T extends { bundlePath: string; conceptId: string; workspacePath: string },
+>(files: T[], targetInput: string): T {
   const target = targetInput.trim();
   if (target.length === 0 || target.includes("\\"))
     throw readErr(INVALID_TARGET, "Read target must be a non-empty OKF path.");
@@ -838,7 +935,20 @@ export async function planEvidenceBrief(options: PlanEvidenceBriefOptions) {
   const qTokens = [...okf.tokenizeFast(qLower, SECTION_STOP_WORDS)].filter((t) => t.length > 1);
   const sq = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
   let remainingChars = budget.maxChars;
-  const evidence = [];
+  const evidence: Array<{
+    item: number;
+    conceptId: string;
+    path: string;
+    title: string;
+    type: string;
+    section?: { sectionId: string; heading: string; headingPath: string[]; level: number };
+    range: Omit<ReadContent, "text">;
+    continuationCues: Array<{ target: string; offset: number; limit: number; command: string }>;
+    excerpt: string;
+    matchedFields: string[];
+    matchReasons: string[];
+    provenance: Awaited<ReturnType<typeof buildProvenance>>;
+  }> = [];
 
   for (let i = 0; i < selected.length && remainingChars > 0; i += 1) {
     const card = selected[i] as SearchResultCard;
@@ -870,9 +980,6 @@ export async function planEvidenceBrief(options: PlanEvidenceBriefOptions) {
     const readLimit = Math.max(1, excerptLimit);
 
     evidence.push({
-      ...({} as {
-        section?: { sectionId: string; heading: string; headingPath: string[]; level: number };
-      }),
       item: evidence.length + 1,
       conceptId: card.conceptId,
       path: card.path,
@@ -1059,8 +1166,7 @@ async function buildProvenance(
   );
   const references = await Promise.all(
     refCits.map(async (cit) => {
-      const base = {
-        ...({} as { conceptId?: string }),
+      const base: { target: string; exists: boolean; line: number; conceptId?: string } = {
         target: cit.target,
         exists: cit.exists,
         line: cit.line,
