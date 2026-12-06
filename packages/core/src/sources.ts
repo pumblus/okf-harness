@@ -25,6 +25,7 @@ export const SOURCE_ADD_BUSY = "SOURCE_ADD_BUSY" as const;
 export const SOURCE_REGISTRATION_FAILED = "SOURCE_REGISTRATION_FAILED" as const;
 const SOURCE_INPUT_NOT_FOUND = "SOURCE_INPUT_NOT_FOUND" as const;
 export const SOURCE_INPUT_UNSUPPORTED = "SOURCE_INPUT_UNSUPPORTED" as const;
+export const SOURCE_URL_INVALID = "SOURCE_URL_INVALID" as const;
 export const SOURCE_NOT_REGISTERED = "SOURCE_NOT_REGISTERED" as const;
 export const RECONCILIATION_EDGE_UNKNOWN = "RECONCILIATION_EDGE_UNKNOWN" as const;
 export const RECONCILIATION_LEDGER_INVALID = "RECONCILIATION_LEDGER_INVALID" as const;
@@ -47,6 +48,8 @@ export type SourceManifestEntry = {
   added_at: string;
   mime?: string;
   title?: string;
+  source_url?: string;
+  original_filename?: string;
   reference_concept?: string;
   notes?: string;
 };
@@ -62,9 +65,13 @@ export type SourceManifestReadResult = {
 };
 export type AddSourceOptions = {
   workspaceRoot: string;
-  input: string;
-  dryRun?: boolean;
-  now?: Date;
+  input?: string | undefined;
+  text?: string | undefined;
+  title?: string | undefined;
+  sourceUrl?: string | undefined;
+  originalFilename?: string | undefined;
+  dryRun?: boolean | undefined;
+  now?: Date | undefined;
 };
 export type SourceAddResult = {
   workspaceRoot: string;
@@ -75,6 +82,12 @@ export type SourceAddResult = {
 };
 export type ListSourcesOptions = { workspaceRoot: string };
 export type ListSourcesResult = { workspaceRoot: string; sources: SourceManifestEntry[] };
+export type InboxFileEntry = {
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: string;
+};
 
 export class SourceManagementError extends Error {
   constructor(
@@ -143,8 +156,96 @@ const MIME_BY_EXT: Record<string, string> = {
   ".json": "application/json",
 };
 
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+const hasControlChars = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
+const stripControlChars = (value: string): string => {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) out += value[i];
+  }
+  return out;
+};
+
+function isSafeOriginalFilename(name: string): boolean {
+  if (name.length === 0 || name.length > 200) return false;
+  if (name.trim() !== name) return false;
+  if (hasControlChars(name)) return false;
+  if (name.includes("/") || name.includes("\\")) return false;
+  if (name === "." || name === "..") return false;
+  if (WINDOWS_DRIVE_PREFIX_RE.test(name)) return false;
+  return true;
+}
+
+export function sanitizeOriginalFilename(raw: string): string | undefined {
+  const cleaned = stripControlChars(raw).replaceAll("\\", "/").trim();
+  if (cleaned.length === 0) return undefined;
+  const withoutDrive = cleaned.replace(WINDOWS_DRIVE_PREFIX_RE, "");
+  const segments = withoutDrive.split("/").filter((seg) => seg.length > 0);
+  const last = segments.at(-1)?.trim();
+  if (!last || last === "." || last === "..") return undefined;
+  const trimmed = last.replace(WINDOWS_DRIVE_PREFIX_RE, "").trim();
+  if (trimmed.length === 0 || trimmed === "." || trimmed === "..") return undefined;
+  if (trimmed.length <= 200) return isSafeOriginalFilename(trimmed) ? trimmed : undefined;
+  const ext = path.posix.extname(trimmed);
+  const capped =
+    ext.length > 0 && ext.length < 32
+      ? `${trimmed.slice(0, 200 - ext.length)}${ext}`
+      : trimmed.slice(0, 200);
+  const finalName = capped.trim();
+  return isSafeOriginalFilename(finalName) ? finalName : undefined;
+}
+
 export async function addSource(options: AddSourceOptions): Promise<SourceAddResult> {
   const workspaceRoot = path.resolve(options.workspaceRoot);
+  const hasText = options.text !== undefined;
+  const rawInput = options.input;
+  const hasInput = rawInput !== undefined && rawInput.trim().length > 0;
+
+  if (hasText && hasInput) {
+    throw srcErr(
+      SOURCE_INPUT_UNSUPPORTED,
+      "Provide either a file/URL input or text content, not both.",
+      workspaceRoot,
+    );
+  }
+  if (!hasText && !hasInput) {
+    throw srcErr(
+      SOURCE_INPUT_UNSUPPORTED,
+      "Source add requires a file path, URL, or text content.",
+      workspaceRoot,
+    );
+  }
+
+  let parsedSourceUrl: URL | undefined;
+  if (options.sourceUrl !== undefined) {
+    parsedSourceUrl = parseHttpUrl(options.sourceUrl);
+    if (parsedSourceUrl === undefined) {
+      throw srcErr(
+        SOURCE_URL_INVALID,
+        "Source URL must be a valid http or https URL.",
+        workspaceRoot,
+      );
+    }
+  }
+
+  const sanitizedOriginalFilename =
+    options.originalFilename === undefined
+      ? undefined
+      : sanitizeOriginalFilename(options.originalFilename);
+  const explicitTitle =
+    typeof options.title === "string" && options.title.trim().length > 0
+      ? options.title.trim()
+      : undefined;
+
   const config = await okf.loadWorkspaceConfig(workspaceRoot);
   const release = options.dryRun === true ? undefined : await acquireLock(workspaceRoot, config);
   try {
@@ -153,13 +254,77 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
       throw srcErr(MANIFEST_INVALID, "Source manifest contains invalid rows.");
     const now = options.now ?? new Date();
     const dryRun = options.dryRun === true;
-    const url = parseHttpUrl(options.input);
+
+    if (hasText) {
+      const text = options.text as string;
+      if (text.trim().length === 0) {
+        throw srcErr(SOURCE_INPUT_UNSUPPORTED, "Source text must not be empty.", workspaceRoot);
+      }
+      const contents = Buffer.from(text, "utf8");
+      const sha256 = createHash("sha256").update(contents).digest("hex");
+      const urlSlugBase = parsedSourceUrl
+        ? parsedSourceUrl.pathname.split("/").filter(Boolean).join("-")
+        : "";
+      const urlNameHint = parsedSourceUrl
+        ? urlSlugBase.length > 0
+          ? `${parsedSourceUrl.hostname}-${urlSlugBase}`
+          : parsedSourceUrl.hostname
+        : undefined;
+      const nameHint =
+        explicitTitle ??
+        (sanitizedOriginalFilename ? titleFromFilename(sanitizedOriginalFilename) : undefined) ??
+        urlNameHint ??
+        "snapshot";
+      const slug = safeSlug(nameHint) || "snapshot";
+      const original = sanitizedOriginalFilename ?? `${slug}.md`;
+      const resultInput = sanitizedOriginalFilename ?? parsedSourceUrl?.href ?? original;
+      const existing = manifest.entries.find((e) => e.kind === "file" && e.sha256 === sha256);
+      if (existing) {
+        return { workspaceRoot, input: resultInput, action: "reused", dryRun, source: existing };
+      }
+      const title =
+        explicitTitle ??
+        (sanitizedOriginalFilename ? titleFromFilename(sanitizedOriginalFilename) : undefined) ??
+        (parsedSourceUrl ? titleFromUrl(parsedSourceUrl) : undefined) ??
+        titleFromFilename(original);
+      const rawPath = await nextRawSourcePath(
+        workspaceRoot,
+        config,
+        now,
+        nameHint,
+        ".md",
+        manifest.entries,
+      );
+      return await commitSource(workspaceRoot, config, resultInput, dryRun, contents, {
+        id: nextSourceId(manifest.entries, now),
+        kind: "file",
+        original,
+        path: rawPath,
+        sha256,
+        added_at: now.toISOString(),
+        mime: "text/markdown",
+        title,
+        ...(parsedSourceUrl === undefined ? {} : { source_url: parsedSourceUrl.href }),
+        ...(sanitizedOriginalFilename === undefined
+          ? {}
+          : { original_filename: sanitizedOriginalFilename }),
+      });
+    }
+
+    const input = rawInput as string;
+    const url = parseHttpUrl(input);
 
     if (url !== undefined) {
+      if (parsedSourceUrl !== undefined) {
+        throw srcErr(
+          SOURCE_INPUT_UNSUPPORTED,
+          "Cannot combine sourceUrl with a URL-only pointer; pass a local file or text content to register a snapshot.",
+          workspaceRoot,
+        );
+      }
       const original = url.href;
       const existing = manifest.entries.find((e) => e.kind === "url" && e.original === original);
-      if (existing)
-        return { workspaceRoot, input: options.input, action: "reused", dryRun, source: existing };
+      if (existing) return { workspaceRoot, input, action: "reused", dryRun, source: existing };
       const contents = `# URL Source\n\nURL: ${original}\nRegistered at: ${now.toISOString()}\n`;
       const slugBase = url.pathname.split("/").filter(Boolean).join("-");
       const nameHint = slugBase.length > 0 ? `${url.hostname}-${slugBase}` : url.hostname;
@@ -171,7 +336,7 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
         ".url.md",
         manifest.entries,
       );
-      return await commitSource(workspaceRoot, config, options.input, dryRun, contents, {
+      return await commitSource(workspaceRoot, config, input, dryRun, contents, {
         id: nextSourceId(manifest.entries, now),
         kind: "url",
         original,
@@ -179,18 +344,14 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
         sha256: createHash("sha256").update(contents).digest("hex"),
         added_at: now.toISOString(),
         mime: "text/markdown",
-        title: titleFromUrl(url),
+        title: explicitTitle ?? titleFromUrl(url),
       });
     }
 
-    const sourcePath = path.resolve(options.input);
+    const sourcePath = path.resolve(input);
     const st: Stats = await stat(sourcePath).catch((e) => {
       if (okf.errorCode(e) === "ENOENT")
-        throw srcErr(
-          SOURCE_INPUT_NOT_FOUND,
-          `Source file does not exist: ${options.input}`,
-          workspaceRoot,
-        );
+        throw srcErr(SOURCE_INPUT_NOT_FOUND, `Source file does not exist: ${input}`, workspaceRoot);
       throw e;
     });
     if (!st.isFile()) {
@@ -203,11 +364,10 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
     const contents = await readFile(sourcePath);
     const sha256 = createHash("sha256").update(contents).digest("hex");
     const existing = manifest.entries.find((e) => e.kind === "file" && e.sha256 === sha256);
-    if (existing)
-      return { workspaceRoot, input: options.input, action: "reused", dryRun, source: existing };
-    const original = path.basename(sourcePath);
+    if (existing) return { workspaceRoot, input, action: "reused", dryRun, source: existing };
+    const original = sanitizedOriginalFilename ?? path.basename(sourcePath);
     const ext = path.extname(original);
-    return await commitSource(workspaceRoot, config, options.input, dryRun, contents, {
+    return await commitSource(workspaceRoot, config, input, dryRun, contents, {
       id: nextSourceId(manifest.entries, now),
       kind: "file",
       original,
@@ -215,7 +375,11 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
       sha256,
       added_at: now.toISOString(),
       mime: MIME_BY_EXT[ext.toLowerCase()] ?? "application/octet-stream",
-      title: titleFromFilename(original),
+      title: explicitTitle ?? titleFromFilename(original),
+      ...(parsedSourceUrl === undefined ? {} : { source_url: parsedSourceUrl.href }),
+      ...(sanitizedOriginalFilename === undefined
+        ? {}
+        : { original_filename: sanitizedOriginalFilename }),
     });
   } finally {
     await release?.();
@@ -278,6 +442,87 @@ export async function listSources(options: ListSourcesOptions): Promise<ListSour
   return { workspaceRoot, sources: manifest.entries };
 }
 
+export async function listInboxFiles(
+  workspaceRootInput: string,
+  config?: WorkspaceConfig,
+): Promise<InboxFileEntry[]> {
+  const workspaceRoot = path.resolve(workspaceRootInput);
+  const cfg = config ?? (await okf.loadWorkspaceConfig(workspaceRoot));
+  const inboxRel = path.posix.normalize(okf.toPosixPath(cfg.paths.raw_inbox));
+  const inboxRes = await safeResolveNoSymlinkPath(workspaceRoot, inboxRel);
+  const resolvedRoot = inboxRes.workspaceRoot;
+  const resolvedInboxAbs = inboxRes.absolutePath;
+
+  let inboxStat: Stats;
+  try {
+    inboxStat = await lstat(resolvedInboxAbs);
+  } catch (e) {
+    const code = okf.errorCode(e);
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    throw e;
+  }
+  if (inboxStat.isSymbolicLink()) {
+    throw new okf.WorkspacePathError(
+      `Path resolves outside workspace: ${inboxRel}`,
+      resolvedRoot,
+      inboxRel,
+    );
+  }
+  if (!inboxStat.isDirectory()) return [];
+
+  const results: InboxFileEntry[] = [];
+  const stack: string[] = [""];
+
+  while (stack.length > 0) {
+    const dirRelInInbox = stack.pop() as string;
+    const dirRelWs = dirRelInInbox === "" ? inboxRel : `${inboxRel}/${dirRelInInbox}`;
+    const dirRes = await safeResolveNoSymlinkPath(resolvedRoot, dirRelWs);
+    const entries = await readdir(dirRes.absolutePath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const relInInbox = dirRelInInbox === "" ? entry.name : `${dirRelInInbox}/${entry.name}`;
+      const relWs = `${inboxRel}/${relInInbox}`;
+
+      if (entry.isSymbolicLink()) {
+        // Enforce I1: throw PATH_OUTSIDE_WORKSPACE for any symlink escaping workspace,
+        // dangling, looping, or pointing outside raw_inbox.
+        const resolved = await okf.safeResolveWorkspacePath(resolvedRoot, relWs);
+        const relToInbox = path.relative(resolvedInboxAbs, resolved.absolutePath);
+        if (relToInbox.startsWith("..") || path.isAbsolute(relToInbox)) {
+          throw new okf.WorkspacePathError(
+            `Path resolves outside workspace: ${relWs}`,
+            resolvedRoot,
+            relWs,
+          );
+        }
+        // Do not follow or list intra-inbox symlinks (prevents cycles and duplicate entries).
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        stack.push(relInInbox);
+        continue;
+      }
+
+      if (entry.isFile()) {
+        if (relInInbox === "README.md") continue;
+        const fileRes = await safeResolveNoSymlinkPath(resolvedRoot, relWs);
+        const st = await lstat(fileRes.absolutePath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        results.push({
+          name: relInInbox,
+          path: relWs,
+          size: st.size,
+          modifiedAt: st.mtime.toISOString(),
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return results;
+}
+
 export async function readSourceManifest(
   workspaceRootInput: string,
   config?: WorkspaceConfig,
@@ -334,6 +579,26 @@ function parseManifestEntry(
     return { ok: false, message: "Manifest kind must be file or url." };
   if (row.kind === "url" && parseHttpUrl(String(row.original)) === undefined)
     return { ok: false, message: "Manifest url original must be a valid http or https URL." };
+  if (row.source_url !== undefined) {
+    if (
+      typeof row.source_url !== "string" ||
+      row.source_url.trim().length === 0 ||
+      parseHttpUrl(row.source_url) === undefined
+    ) {
+      return { ok: false, message: "Manifest source_url must be a valid http or https URL." };
+    }
+  }
+  if (row.original_filename !== undefined) {
+    if (
+      typeof row.original_filename !== "string" ||
+      !isSafeOriginalFilename(row.original_filename)
+    ) {
+      return {
+        ok: false,
+        message: "Manifest original_filename must be a safe basename without path separators.",
+      };
+    }
+  }
   if (row.status !== undefined && row.status !== "registered")
     return { ok: false, message: "Manifest status must be registered." };
   if (!isSourceId(String(row.id)))
@@ -361,7 +626,14 @@ function parseManifestEntry(
     sha256: String(row.sha256),
     added_at: String(row.added_at),
   };
-  for (const opt of ["mime", "title", "reference_concept", "notes"] as const) {
+  for (const opt of [
+    "mime",
+    "title",
+    "source_url",
+    "original_filename",
+    "reference_concept",
+    "notes",
+  ] as const) {
     if (typeof row[opt] === "string" && (row[opt] as string).trim().length > 0)
       entry[opt] = String(row[opt]);
   }

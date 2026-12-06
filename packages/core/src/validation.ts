@@ -500,6 +500,7 @@ export type WorkspaceStatus = {
   name?: string;
   wikiFiles: number;
   concepts: number;
+  inbox: src.InboxFileEntry[];
   lint: LintResult;
   check: CheckResult;
   warnings: WorkspaceWarning[];
@@ -582,9 +583,10 @@ export async function initWorkspace(options: InitWorkspaceOptions) {
   };
 }
 
-export async function readWorkspaceStatus(workspaceRootInput: string): Promise<WorkspaceStatus> {
-  const workspaceRoot = path.resolve(workspaceRootInput);
-  const snapshot = await readWorkspaceSnapshot(workspaceRoot);
+export async function readWorkspaceStatusFromSnapshot(
+  snapshot: WorkspaceSnapshot,
+): Promise<WorkspaceStatus> {
+  const { workspaceRoot } = snapshot;
   const { lint, check } = await runCheckPipeline(snapshot);
   const warnings: WorkspaceWarning[] = [];
   if (!snapshot.config) {
@@ -597,10 +599,22 @@ export async function readWorkspaceStatus(workspaceRootInput: string): Promise<W
       initialized,
       wikiFiles: 0,
       concepts: 0,
+      inbox: [],
       lint,
       check,
       warnings,
     };
+  }
+  let inbox: src.InboxFileEntry[] = [];
+  try {
+    inbox = await src.listInboxFiles(workspaceRoot, snapshot.config);
+  } catch (e) {
+    if (e instanceof okf.WorkspacePathError) {
+      warnings.push({ code: e.code, message: e.message });
+    } else {
+      const msg = e instanceof Error ? e.message : "Could not scan workspace inbox.";
+      warnings.push({ code: WORKSPACE_READ_FAILED, message: msg });
+    }
   }
   return {
     workspaceRoot,
@@ -608,10 +622,15 @@ export async function readWorkspaceStatus(workspaceRootInput: string): Promise<W
     name: snapshot.config.workspace.name,
     wikiFiles: snapshot.files.length,
     concepts: snapshot.conceptCount,
+    inbox,
     lint,
     check,
     warnings,
   };
+}
+
+export async function readWorkspaceStatus(workspaceRootInput: string): Promise<WorkspaceStatus> {
+  return readWorkspaceStatusFromSnapshot(await readWorkspaceSnapshot(workspaceRootInput));
 }
 
 export async function resolveWorkspaceRoot(options: {

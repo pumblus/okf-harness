@@ -1,4 +1,4 @@
-import { lstat, mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
   BootstrapAgent,
@@ -225,10 +225,13 @@ export function registerWorkspaceCommands(
   io: CliIo,
   setExitCode: (c: number) => void,
 ): void {
-  rt.registerHumanRenderer(
-    "status",
-    (e) => `${e.ok ? "OK" : "FAILED"} status\n${e.next[0] ? `Next: ${e.next[0]}\n` : ""}`,
-  );
+  rt.registerHumanRenderer("status", (e) => {
+    const d = e.data as { inbox?: { count?: number } } | undefined;
+    const inboxCount = typeof d?.inbox?.count === "number" ? d.inbox.count : 0;
+    const inboxLine =
+      inboxCount > 0 ? `Inbox: ${inboxCount} pending ${inboxCount === 1 ? "file" : "files"}\n` : "";
+    return `${e.ok ? "OK" : "FAILED"} status\n${inboxLine}${e.next[0] ? `Next: ${e.next[0]}\n` : ""}`;
+  });
   rt.registerHumanRenderer("check", humanCheck);
   const resWs = (options: Record<string, unknown>) =>
     core.resolveWorkspaceRoot({ workspaceRoot: options.workspace as string | undefined });
@@ -246,6 +249,10 @@ export function registerWorkspaceCommands(
         name: res.name,
         wikiFiles: res.wikiFiles,
         concepts: res.concepts,
+        inbox: {
+          count: res.inbox.length,
+          files: res.inbox,
+        },
         check: { status: res.check.status, okfVersion: res.check.okfVersion },
         capabilities: {
           evidence: "available",
@@ -346,38 +353,10 @@ async function readWorkspaceStatusWithSources(workspaceRootInput: string): Promi
   sources: ReadonlyArray<{ kind: string }>;
 }> {
   const snapshot = await core.readWorkspaceSnapshot(workspaceRootInput);
-  const lint = await core.lintWorkspaceFromSnapshot(snapshot);
-  const check = core.checkLintResult(lint, core.checkCurrencyFromSnapshot(snapshot, lint));
-  if (!snapshot.config) {
-    const initialized = await lstat(path.join(snapshot.workspaceRoot, "okfh.config.yaml")).then(
-      () => true,
-      (e) => core.errorCode(e) !== "ENOENT" && core.errorCode(e) !== "ENOTDIR",
-    );
-    return {
-      status: {
-        workspaceRoot: snapshot.workspaceRoot,
-        initialized,
-        wikiFiles: 0,
-        concepts: 0,
-        lint,
-        check,
-        warnings: [],
-      },
-      sources: [],
-    };
-  }
+  const status = await core.readWorkspaceStatusFromSnapshot(snapshot);
   return {
-    status: {
-      workspaceRoot: snapshot.workspaceRoot,
-      initialized: true,
-      name: snapshot.config.workspace.name,
-      wikiFiles: snapshot.files.length,
-      concepts: snapshot.conceptCount,
-      lint,
-      check,
-      warnings: [],
-    },
-    sources: snapshot.manifestEntries,
+    status,
+    sources: snapshot.config ? snapshot.manifestEntries : [],
   };
 }
 
@@ -659,7 +638,16 @@ function registerSourceCommands(
     program,
     "source <action> [input] [revision]",
     "Register, list, and reconcile OKF Harness raw sources.",
-    [["--workspace <path>", true], ["--dry-run"], ["--note <text>"], ["--json"]],
+    [
+      ["--workspace <path>", true],
+      ["--dry-run"],
+      ["--note <text>"],
+      ["--text <text>"],
+      ["--title <title>"],
+      ["--source-url <url>"],
+      ["--original-filename <filename>"],
+      ["--json"],
+    ],
     async (args, options) => {
       const [action, input, revision] = args;
       const ws = options.workspace as string;
@@ -708,18 +696,32 @@ function registerSourceCommands(
         const next = ["Use okfh source add <path-or-url> --workspace <path> --json."];
         return bad("source", "INVALID_SOURCE_ACTION", msg, next, path.resolve(ws));
       }
-      if (input === undefined) {
-        const msg = "source add requires a file path or URL.";
-        const next = ["Pass a local file path or URL to okfh source add."];
+      const text = options.text as string | undefined;
+      const title = options.title as string | undefined;
+      const sourceUrl = options.sourceUrl as string | undefined;
+      const originalFilename = options.originalFilename as string | undefined;
+      if (input === undefined && text === undefined) {
+        const msg = "source add requires a file path, URL, or --text content.";
+        const next = ["Pass a local file path, URL, or --text content to okfh source add."];
         return bad("source add", "SOURCE_INPUT_REQUIRED", msg, next, path.resolve(ws), 2);
+      }
+      if (input !== undefined && text !== undefined) {
+        const msg = "Provide either a file/URL input or --text, not both.";
+        const next = ["Pass either a file path or --text to okfh source add."];
+        return bad("source add", "SOURCE_INPUT_UNSUPPORTED", msg, next, path.resolve(ws), 1);
       }
       const nextMsg =
         "Check the source input and workspace path, then rerun okfh source add --json.";
-      const exitFor = (code: string) => (code === "SOURCE_INPUT_UNSUPPORTED" ? 1 : 5);
+      const exitFor = (code: string) =>
+        code === "SOURCE_INPUT_UNSUPPORTED" || code === "SOURCE_URL_INVALID" ? 1 : 5;
       return runSourceOp("source add", ws, json, nextMsg, exitFor, async () => {
         const r = await core.addSource({
           workspaceRoot: ws,
           input,
+          text,
+          title,
+          sourceUrl,
+          originalFilename,
           dryRun: options.dryRun === true,
         });
         return {

@@ -149,13 +149,13 @@ Use `--agents codex`, `--agents claude`, or `--agents all`. `status` reports `mi
 
 ### status
 
-Reports workspace initialization, wiki file count, concept count, concise check state, available capabilities, and a Workspace next step through the existing `next` field.
+Reports workspace initialization, wiki file count, concept count, pending inbox files, concise check state, available capabilities, and a Workspace next step through the existing `next` field.
 
 ```bash
 okfh status --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 ```
 
-When human-readable output has a next step, `status` shows the first one as `Next: ...`. In the current CLI, `evidence`, `search`, `read`, and `graph` are available. There is no `okfh query` command.
+`data.inbox` reports `{ "count": <n>, "files": [...] }` for non-hidden files staged under `paths.raw_inbox` (default `raw/inbox`, excluding the scaffold `README.md`), with workspace-relative POSIX paths, byte sizes, and ISO-8601 modification timestamps. Inbox files are never treated as registered raw sources or registered automatically. When pending inbox files are present, human-readable output adds `Inbox: <n> pending file(s)`. When human-readable output has a next step, `status` shows the first one as `Next: ...`. In the current CLI, `evidence`, `search`, `read`, and `graph` are available. There is no `okfh query` command.
 
 ### check
 
@@ -190,14 +190,17 @@ The JSON payload reports `data.runtime.version` and `data.state`, one of `record
 
 ### source add
 
-Registers a local file or URL pointer as source material.
+Registers a local file, URL source pointer, or immutable text snapshot as source material.
 
 ```bash
 okfh source add ~/Downloads/paper.pdf --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 okfh source add https://example.com/article --workspace "$HOME/Documents/OKF Harness/ai-research" --json
+okfh source add --text "# Captured Article..." --title "Captured Article" --source-url https://example.com/article --original-filename article.md --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 ```
 
-File sources are copied under `raw/sources/YYYY/MM/` and recorded in `.okfh/manifest.jsonl` with a SHA-256 hash. URL sources record the URL as a source pointer. The current CLI does not fetch webpage contents automatically.
+File sources are copied under `raw/sources/YYYY/MM/` and recorded in `.okfh/manifest.jsonl` with a SHA-256 hash. URL sources record the URL as a traceable source pointer. The current CLI does not fetch webpage contents automatically.
+
+To register captured text content as an immutable Markdown raw source under `raw/sources/YYYY/MM/`, pass `--text <text>` with optional `--title <title>`, `--source-url <url>` (validated as `http:` or `https:`), and `--original-filename <filename>` (sanitized to a safe basename without local absolute paths). `--source-url`, `--title`, and `--original-filename` may also be paired with a local file path, but `--source-url` cannot be combined with a URL-only pointer and `--text` cannot be combined with a positional path or URL.
 
 Use `--dry-run` to see the planned source record without writing.
 

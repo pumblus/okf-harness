@@ -149,13 +149,13 @@ okfh bootstrap uninstall --agents codex --json
 
 ### status
 
-报告工作区初始化状态、Wiki 文件数量、概念数量、简要 check 状态、可用能力，以及现有 `next` 字段中的工作区下一步。
+报告工作区初始化状态、Wiki 文件数量、概念数量、待整理收件箱文件、简要 check 状态、可用能力，以及现有 `next` 字段中的工作区下一步。
 
 ```bash
 okfh status --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 ```
 
-人类可读输出中如果有下一步，`status` 会把第一条显示为 `Next: ...`。当前 CLI 可用能力包括 `evidence`、`search`、`read` 和 `graph`。没有 `okfh query` 命令。
+`data.inbox` 会以 `{ "count": <n>, "files": [...] }` 返回 `paths.raw_inbox`（默认 `raw/inbox`，不含初始 `README.md` 与隐藏文件）下待整理的文件列表，仅包含工作区相对 POSIX 路径、字节大小和 ISO-8601 修改时间。收件箱文件不会被视为已注册原始资料，也不会自动注册。存在待整理文件时，人类可读输出会额外显示 `Inbox: <n> pending file(s)`。人类可读输出中如果有下一步，`status` 会把第一条显示为 `Next: ...`。当前 CLI 可用能力包括 `evidence`、`search`、`read` 和 `graph`。没有 `okfh query` 命令。
 
 ### check
 
@@ -190,14 +190,17 @@ JSON 载荷会报告 `data.runtime.version` 和 `data.state`，`state` 取值为
 
 ### source add
 
-将本地文件或 URL 指针注册为资料来源。
+将本地文件、URL 指针或不可变文本快照注册为资料来源。
 
 ```bash
 okfh source add ~/Downloads/paper.pdf --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 okfh source add https://example.com/article --workspace "$HOME/Documents/OKF Harness/ai-research" --json
+okfh source add --text "# Captured Article..." --title "Captured Article" --source-url https://example.com/article --original-filename article.md --workspace "$HOME/Documents/OKF Harness/ai-research" --json
 ```
 
 文件来源会被复制到 `raw/sources/YYYY/MM/` 下，并在 `.okfh/manifest.jsonl` 中记录 SHA-256 哈希。URL 来源将 URL 记录为来源指针。当前 CLI 不会自动抓取网页内容。
+
+如需把宿主已抓取的文本内容作为不可变 Markdown 原始资料写入 `raw/sources/YYYY/MM/`，可传入 `--text <text>`，并可搭配 `--title <title>`、`--source-url <url>`（仅允许 `http:` 或 `https:`）以及 `--original-filename <filename>`（自动清洗为不含本机绝对路径的安全文件名）。`--source-url`、`--title` 和 `--original-filename` 也可与本地文件路径组合使用，但 `--source-url` 不能与纯 URL 指针混用，`--text` 不能与位置参数路径或 URL 混用。
 
 用 `--dry-run` 查看计划注册的来源记录，不实际写入。
 

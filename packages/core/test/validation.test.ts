@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -9,8 +9,12 @@ import {
   checkLintResult,
   checkWorkspace,
   clearReconciliation,
+  createIngestPlan,
+  initWorkspace,
   lintWorkspace,
   lintWorkspaceFromSnapshot,
+  listInboxFiles,
+  PATH_OUTSIDE_WORKSPACE,
   planEvidenceBrief,
   readReconciliationLedger,
   readSourceManifest,
@@ -19,10 +23,12 @@ import {
   readWorkspaceSnapshot,
   readWorkspaceStatus,
   reconciliationLedgerPath,
+  SOURCE_INPUT_UNSUPPORTED,
+  SOURCE_URL_INVALID,
   searchWorkspace,
   searchWorkspaceFromSnapshot,
 } from "../src/index.js";
-import { copyValidWorkspace, validWorkspaceFixture, writeWsFile } from "./helpers.js";
+import { copyValidWorkspace, makeTempDir, validWorkspaceFixture, writeWsFile } from "./helpers.js";
 
 async function addLocal(ws: string, rel: string, contents: string) {
   const input = await writeWsFile(ws, rel, contents);
@@ -410,5 +416,226 @@ describe("OKF linter, check verdicts, currency seals, reconciliation, and snapsh
     expect((await checkWorkspace(ws)).harnessLint.findings.high).toContainEqual(
       expect.objectContaining({ code: "RECONCILIATION_LEDGER_INVALID" }),
     );
+  });
+
+  it("lists inbox files safely with I1 containment, hidden-file filtering, custom paths, and status wiring", async () => {
+    const missingInboxWs = await copyValidWorkspace();
+    expect(await listInboxFiles(missingInboxWs)).toEqual([]);
+
+    const root = await makeTempDir("okfh-inbox-");
+    const ws = path.join(root, "inbox-ws");
+    await initWorkspace({ workspaceRoot: ws, name: "Inbox WS" });
+    // Scaffolded raw/inbox/README.md does not count as a pending user file.
+    expect(await listInboxFiles(ws)).toEqual([]);
+
+    await writeWsFile(ws, "raw/inbox/.DS_Store", "junk");
+    await writeWsFile(ws, "raw/inbox/.gitkeep", "");
+    await writeWsFile(ws, "raw/inbox/.hidden-dir/secret.md", "hidden");
+    await writeWsFile(ws, "raw/inbox/zebra.pdf", "pdf-bytes");
+    await writeWsFile(ws, "raw/inbox/batch/alpha.md", "# Alpha\n");
+    await writeWsFile(ws, "raw/inbox/batch/.hidden.txt", "ignore");
+
+    // Intra-inbox symlink is skipped without looping or duplicating.
+    await symlink(path.join(ws, "raw/inbox"), path.join(ws, "raw/inbox/self-loop"));
+
+    const listed = await listInboxFiles(ws);
+    expect(listed.map((f) => ({ name: f.name, path: f.path, size: f.size }))).toEqual([
+      { name: "batch/alpha.md", path: "raw/inbox/batch/alpha.md", size: 8 },
+      { name: "zebra.pdf", path: "raw/inbox/zebra.pdf", size: 9 },
+    ]);
+    for (const entry of listed) {
+      expect(Date.parse(entry.modifiedAt)).not.toBeNaN();
+      expect(entry.name.startsWith("/")).toBe(false);
+      expect(entry.path.startsWith("/")).toBe(false);
+      expect(entry.path).not.toContain(ws);
+    }
+
+    const status = await readWorkspaceStatus(ws);
+    expect(status.inbox).toEqual(listed);
+    expect(status.warnings).toEqual([]);
+    // Inbox files are NOT auto-registered raw sources.
+    expect((await readSourceManifest(ws)).entries).toEqual([]);
+
+    // Custom paths.raw_inbox is respected.
+    const customWs = path.join(root, "custom-inbox-ws");
+    await initWorkspace({ workspaceRoot: customWs, name: "Custom Inbox" });
+    const cfgPath = path.join(customWs, "okfh.config.yaml");
+    await writeFile(
+      cfgPath,
+      (await readFile(cfgPath, "utf8")).replace("raw_inbox: raw/inbox", "raw_inbox: staging/drop"),
+      "utf8",
+    );
+    await writeWsFile(customWs, "staging/drop/report.txt", "hello");
+    expect(await listInboxFiles(customWs)).toEqual([
+      expect.objectContaining({
+        name: "report.txt",
+        path: "staging/drop/report.txt",
+        size: 5,
+      }),
+    ]);
+
+    // I1: symlinks escaping inbox or workspace are rejected with PATH_OUTSIDE_WORKSPACE.
+    const outside = path.join(root, "inbox-outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "secret.txt"), "top-secret", "utf8");
+
+    await symlink(path.join(outside, "secret.txt"), path.join(ws, "raw/inbox/escape.txt"));
+    await expect(listInboxFiles(ws)).rejects.toMatchObject({ code: PATH_OUTSIDE_WORKSPACE });
+
+    // readWorkspaceStatus isolates the escaping symlink via warning and exposes zero external files.
+    const warnedStatus = await readWorkspaceStatus(ws);
+    expect(warnedStatus.inbox).toEqual([]);
+    expect(warnedStatus.warnings).toContainEqual(
+      expect.objectContaining({ code: PATH_OUTSIDE_WORKSPACE }),
+    );
+    await rm(path.join(ws, "raw/inbox/escape.txt"));
+
+    // Directory symlink pointing outside is rejected and never traversed.
+    await symlink(
+      outside,
+      path.join(ws, "raw/inbox/escape-dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(listInboxFiles(ws)).rejects.toMatchObject({ code: PATH_OUTSIDE_WORKSPACE });
+    await rm(path.join(ws, "raw/inbox/escape-dir"));
+
+    // Symlink pointing outside inbox into sibling workspace dir is also rejected.
+    await symlink(path.join(ws, "wiki/index.md"), path.join(ws, "raw/inbox/sibling.md"));
+    await expect(listInboxFiles(ws)).rejects.toMatchObject({ code: PATH_OUTSIDE_WORKSPACE });
+  });
+
+  it("registers immutable text snapshots with sourceUrl and originalFilename while preserving URL pointers", async () => {
+    const ws = await copyValidWorkspace();
+    const now = new Date("2026-12-06T12:00:00.000Z");
+
+    const snap = await addSource({
+      workspaceRoot: ws,
+      text: "# Captured Article\n\nKey takeaway.\n",
+      title: "Captured Article",
+      sourceUrl: "https://example.com/posts/captured-article",
+      originalFilename: "/Users/private-alice/Downloads/captured-article.md",
+      now,
+    });
+    expect(snap.action).toBe("registered");
+    expect(snap.source).toMatchObject({
+      kind: "file",
+      original: "captured-article.md",
+      original_filename: "captured-article.md",
+      source_url: "https://example.com/posts/captured-article",
+      title: "Captured Article",
+      mime: "text/markdown",
+    });
+    expect(snap.source.path).toBe("raw/sources/2026/12/captured-article.md");
+    expect(await readFile(path.join(ws, snap.source.path), "utf8")).toBe(
+      "# Captured Article\n\nKey takeaway.\n",
+    );
+
+    const manifestRaw = await readFile(path.join(ws, ".okfh/manifest.jsonl"), "utf8");
+    expect(manifestRaw).not.toContain("private-alice");
+    expect(manifestRaw).toContain("https://example.com/posts/captured-article");
+    expect((await checkWorkspace(ws)).status).toBe("ready");
+    expect((await createIngestPlan({ workspaceRoot: ws, source: snap.source.id })).source.id).toBe(
+      snap.source.id,
+    );
+
+    // I10 deduplication on identical bytes.
+    const dup = await addSource({
+      workspaceRoot: ws,
+      text: "# Captured Article\n\nKey takeaway.\n",
+      title: "Another Title",
+      sourceUrl: "https://example.com/posts/captured-article",
+      now,
+    });
+    expect(dup.action).toBe("reused");
+    expect(dup.source.id).toBe(snap.source.id);
+
+    // Suspected revision matching works via original_filename / original.
+    const rev = await addSource({
+      workspaceRoot: ws,
+      text: "# Captured Article v2\n\nUpdated takeaway.\n",
+      originalFilename: "C:\\Users\\alice\\captured-article.md",
+      sourceUrl: "https://example.com/posts/captured-article",
+      now,
+    });
+    expect(rev.action).toBe("registered");
+    expect(rev.source.original).toBe("captured-article.md");
+    expect(rev.source.original_filename).toBe("captured-article.md");
+    const lintIssues = (await lintWorkspace(ws)).issues;
+    expect(lintIssues).toContainEqual(
+      expect.objectContaining({ code: "SOURCE_LINEAGE_SUSPECTED", path: rev.source.path }),
+    );
+    await clearReconciliation({
+      workspaceRoot: ws,
+      priorSourceId: snap.source.id,
+      revisionSourceId: rev.source.id,
+      note: "Updated wiki for v2 snapshot.",
+    });
+    expect((await lintWorkspace(ws)).issues).toEqual([]);
+
+    // I9 invalid sourceUrl rejection.
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,hi",
+      "ftp://example.com/file",
+      "not-a-url",
+      "",
+    ]) {
+      await expect(
+        addSource({ workspaceRoot: ws, text: "# Test\n", sourceUrl: badUrl }),
+      ).rejects.toMatchObject({ code: SOURCE_URL_INVALID });
+    }
+
+    // Reject ambiguous combinations and blank text.
+    await expect(
+      addSource({
+        workspaceRoot: ws,
+        input: "https://example.com/only-pointer",
+        sourceUrl: "https://example.com/other",
+      }),
+    ).rejects.toMatchObject({ code: SOURCE_INPUT_UNSUPPORTED });
+    await expect(addSource({ workspaceRoot: ws, text: "   \n  " })).rejects.toMatchObject({
+      code: SOURCE_INPUT_UNSUPPORTED,
+    });
+
+    // 100% backward compatibility for URL-only pointer sources.
+    const urlOnly = await addSource({
+      workspaceRoot: ws,
+      input: "https://example.com/pointer-only",
+      now,
+    });
+    expect(urlOnly.action).toBe("registered");
+    expect(urlOnly.source).toMatchObject({
+      kind: "url",
+      original: "https://example.com/pointer-only",
+    });
+    expect(urlOnly.source.path).toMatch(/\.url\.md$/);
+    expect(urlOnly.source.source_url).toBeUndefined();
+    expect(urlOnly.source.original_filename).toBeUndefined();
+
+    // Manifest validation rejects malformed source_url and unsafe original_filename.
+    const badManifestWs = await copyValidWorkspace();
+    const mfPath = path.join(badManifestWs, ".okfh/manifest.jsonl");
+    const existingRow = JSON.parse((await readFile(mfPath, "utf8")).trim()) as Record<
+      string,
+      unknown
+    >;
+    await writeFile(
+      mfPath,
+      `${JSON.stringify({ ...existingRow, source_url: "javascript:alert(1)" })}\n`,
+      "utf8",
+    );
+    expect((await readSourceManifest(badManifestWs)).issues).toEqual([
+      expect.objectContaining({ code: "MANIFEST_INVALID", line: 1 }),
+    ]);
+
+    await writeFile(
+      mfPath,
+      `${JSON.stringify({ ...existingRow, original_filename: "/Users/alice/secret.md" })}\n`,
+      "utf8",
+    );
+    expect((await readSourceManifest(badManifestWs)).issues).toEqual([
+      expect.objectContaining({ code: "MANIFEST_INVALID", line: 1 }),
+    ]);
   });
 });

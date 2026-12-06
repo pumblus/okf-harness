@@ -134,6 +134,154 @@ describe("@okf-harness/cli sources, ingest plans, answer queries, and closed mai
     expect(await readdir(outside)).toEqual(["sentinel.txt"]);
   });
 
+  it("registers immutable text and file snapshots with --source-url while rejecting invalid flag combinations", async () => {
+    const { root, workspace } = await initWs();
+    const snapBody = "# Web Capture\n\nCaptured paragraph.\n";
+    const snapSha = createHash("sha256").update(snapBody).digest("hex");
+
+    const planned = await okfh(
+      "source",
+      "add",
+      "--text",
+      snapBody,
+      "--title",
+      "Web Capture",
+      "--source-url",
+      "https://example.com/posts/web-capture",
+      "--original-filename",
+      "/Users/private-user/web-capture.md",
+      "--dry-run",
+      "--workspace",
+      workspace,
+    );
+    expect(planned.exitCode).toBe(0);
+    expect(planned.result.data).toMatchObject({
+      action: "planned",
+      dryRun: true,
+      source: {
+        kind: "file",
+        original: "web-capture.md",
+        original_filename: "web-capture.md",
+        source_url: "https://example.com/posts/web-capture",
+        title: "Web Capture",
+        sha256: snapSha,
+      },
+    });
+    await expect(stat(path.join(workspace, planned.result.data.source.path))).rejects.toMatchObject(
+      { code: "ENOENT" },
+    );
+
+    const reg = await okfh(
+      "source",
+      "add",
+      "--text",
+      snapBody,
+      "--title",
+      "Web Capture",
+      "--source-url",
+      "https://example.com/posts/web-capture",
+      "--original-filename",
+      "/Users/private-user/web-capture.md",
+      "--workspace",
+      workspace,
+    );
+    expect(reg.exitCode).toBe(0);
+    expect(reg.result.data).toMatchObject({
+      action: "registered",
+      dryRun: false,
+      source: {
+        kind: "file",
+        original: "web-capture.md",
+        original_filename: "web-capture.md",
+        source_url: "https://example.com/posts/web-capture",
+        title: "Web Capture",
+        sha256: snapSha,
+      },
+    });
+    expect(await readFile(path.join(workspace, reg.result.data.source.path), "utf8")).toBe(
+      snapBody,
+    );
+    const mf = await readFile(path.join(workspace, ".okfh/manifest.jsonl"), "utf8");
+    expect(mf).not.toContain("private-user");
+
+    // Deduplicates identical text snapshot.
+    const dup = await okfh(
+      "source",
+      "add",
+      "--text",
+      snapBody,
+      "--source-url",
+      "https://example.com/posts/web-capture",
+      "--workspace",
+      workspace,
+    );
+    expect(dup.exitCode).toBe(0);
+    expect(dup.result.data.action).toBe("reused");
+    expect(dup.result.data.source.id).toBe(reg.result.data.source.id);
+
+    // Local file + --source-url works cleanly.
+    const savedFile = path.join(root, "saved-article.md");
+    await writeFile(savedFile, "# Saved Locally\n\nBody.\n");
+    const fileWithUrl = await okfh(
+      "source",
+      "add",
+      savedFile,
+      "--source-url",
+      "https://example.com/saved-article",
+      "--workspace",
+      workspace,
+    );
+    expect(fileWithUrl.exitCode).toBe(0);
+    expect(fileWithUrl.result.data.source).toMatchObject({
+      kind: "file",
+      original: "saved-article.md",
+      source_url: "https://example.com/saved-article",
+    });
+
+    // Rejects invalid --source-url schemes cleanly (exit 1).
+    const badScheme = await okfh(
+      "source",
+      "add",
+      "--text",
+      "# Bad URL\n",
+      "--source-url",
+      "javascript:alert(1)",
+      "--workspace",
+      workspace,
+    );
+    expect(badScheme.exitCode).toBe(1);
+    expect(badScheme.error.error.code).toBe("SOURCE_URL_INVALID");
+
+    // Rejects --source-url combined with URL-only pointer.
+    const conflictUrl = await okfh(
+      "source",
+      "add",
+      "https://example.com/pointer",
+      "--source-url",
+      "https://example.com/other",
+      "--workspace",
+      workspace,
+    );
+    expect(conflictUrl.exitCode).toBe(1);
+    expect(conflictUrl.error.error.code).toBe("SOURCE_INPUT_UNSUPPORTED");
+
+    // Rejects both positional input and --text.
+    const bothInputs = await okfh(
+      "source",
+      "add",
+      savedFile,
+      "--text",
+      "# Inline\n",
+      "--workspace",
+      workspace,
+    );
+    expect(bothInputs.exitCode).toBe(1);
+    expect(bothInputs.error.error.code).toBe("SOURCE_INPUT_UNSUPPORTED");
+
+    // Workspace check remains ready.
+    expect((await okfh("check", "--workspace", workspace)).result.data.status).toBe("ready");
+  });
+
   it("reconciles source revisions, validates ledger safety, and generates deterministic ingest plans", async () => {
     const [{ root, workspace }, { workspace: planWs }, { workspace: qWs }] = await Promise.all([
       initWs(),

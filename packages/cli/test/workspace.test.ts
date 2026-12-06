@@ -164,13 +164,43 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     expect(st.result).toMatchObject({
       ok: true,
       command: "status",
-      data: { initialized: true, check: { status: "ready", okfVersion: "0.1" } },
+      data: {
+        initialized: true,
+        inbox: { count: 0, files: [] },
+        check: { status: "ready", okfVersion: "0.1" },
+      },
       next: [NEXT_LOCAL],
     });
     expect(st.result.data).not.toHaveProperty("okfConformance");
     expect((await okfhText("status", "--workspace", workspace)).stdout).toBe(
       `OK status\nNext: ${NEXT_LOCAL}\n`,
     );
+
+    // Pending inbox files are surfaced in status JSON and human output without auto-registering.
+    await writeFile(path.join(workspace, "raw/inbox/.DS_Store"), "ignore");
+    await writeFile(path.join(workspace, "raw/inbox/drop-one.md"), "# Dropped\n");
+    const stOneInbox = await okfh("status", "--workspace", workspace);
+    expect(stOneInbox.result.data.inbox).toEqual({
+      count: 1,
+      files: [
+        expect.objectContaining({
+          name: "drop-one.md",
+          path: "raw/inbox/drop-one.md",
+          size: 10,
+        }),
+      ],
+    });
+    expect(stOneInbox.result.next).toEqual([NEXT_LOCAL]);
+    expect((await okfhText("status", "--workspace", workspace)).stdout).toBe(
+      `OK status\nInbox: 1 pending file\nNext: ${NEXT_LOCAL}\n`,
+    );
+    await writeFile(path.join(workspace, "raw/inbox/drop-two.txt"), "second");
+    expect((await okfhText("status", "--workspace", workspace)).stdout).toBe(
+      `OK status\nInbox: 2 pending files\nNext: ${NEXT_LOCAL}\n`,
+    );
+    await rm(path.join(workspace, "raw/inbox/drop-one.md"));
+    await rm(path.join(workspace, "raw/inbox/drop-two.txt"));
+    await rm(path.join(workspace, "raw/inbox/.DS_Store"));
 
     const chk = await okfh("check", "--workspace", workspace);
     expect(chk.result).toMatchObject({

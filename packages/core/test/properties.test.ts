@@ -33,6 +33,7 @@ import {
   type LintIssue,
   type LintResult,
   lintWorkspace,
+  listInboxFiles,
   MANIFEST_INVALID,
   MISSING_INDEX_ENTRY,
   maskFencedCode,
@@ -61,10 +62,12 @@ import {
   SOURCE_ADD_BUSY,
   SOURCE_HASH_DRIFT,
   SOURCE_MISSING,
+  SOURCE_URL_INVALID,
   SourceManagementError,
   type SourceManifestEntry,
   safeResolveWorkspacePath,
   safeSlug,
+  sanitizeOriginalFilename,
   scanConcepts,
   searchWorkspaceFromSnapshot,
   TARGET_NOT_FOUND,
@@ -1566,5 +1569,228 @@ describe("@okf-harness/core formal invariants & historical bug properties", () =
       }),
       { numRuns: 150 },
     );
+  });
+
+  it("[I1, ADR-0058] enforces listInboxFiles symlink escape isolation, hidden-file filtering, and zero absolute path leakage", async () => {
+    const root = await makeTempRoot();
+    const outside = path.join(root, "outside-secret");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "secret.txt"), "do-not-expose", "utf8");
+
+    let idx = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.uniqueArray(
+          fc
+            .tuple(
+              fc.option(safeSegArb),
+              safeSegArb.filter((s) => s !== "README"),
+              fc.constantFrom(".md", ".pdf", ".txt"),
+            )
+            .map(([dir, name, ext]) => (dir ? `${dir}/${name}${ext}` : `${name}${ext}`)),
+          { minLength: 0, maxLength: 5 },
+        ),
+        fc.uniqueArray(
+          fc
+            .tuple(
+              fc.constantFrom(".DS_Store", ".gitkeep", ".secret.md", ".hidden/nested.md"),
+              safeSegArb,
+            )
+            .map(([h, s]) => (h.includes("/") ? `.${s}/nested.md` : `${h}`)),
+          { maxLength: 3 },
+        ),
+        fc.constantFrom("clean", "outside-file-symlink", "outside-dir-symlink", "dangling-symlink"),
+        safeSegArb,
+        async (visibleFiles, hiddenFiles, escapeMode, linkName) => {
+          const ws = path.join(root, `inbox-prop-${++idx}`);
+          await initWorkspace({ workspaceRoot: ws, name: "Inbox Prop WS" });
+          const inboxAbs = path.join(ws, "raw/inbox");
+
+          for (const rel of visibleFiles) {
+            const abs = path.join(inboxAbs, rel);
+            await mkdir(path.dirname(abs), { recursive: true });
+            await writeFile(abs, `content:${rel}`, "utf8");
+          }
+          for (const rel of hiddenFiles) {
+            const abs = path.join(inboxAbs, rel);
+            await mkdir(path.dirname(abs), { recursive: true });
+            await writeFile(abs, "hidden", "utf8");
+          }
+
+          if (escapeMode === "outside-file-symlink") {
+            await symlink(
+              path.join(outside, "secret.txt"),
+              path.join(inboxAbs, `link-${linkName}.txt`),
+            );
+          } else if (escapeMode === "outside-dir-symlink") {
+            await symlink(
+              outside,
+              path.join(inboxAbs, `dir-${linkName}`),
+              process.platform === "win32" ? "junction" : "dir",
+            );
+          } else if (escapeMode === "dangling-symlink") {
+            await symlink(
+              path.join(outside, `missing-${linkName}.txt`),
+              path.join(inboxAbs, `dangling-${linkName}.txt`),
+            );
+          }
+
+          if (escapeMode === "clean") {
+            const items = await listInboxFiles(ws);
+            const expectedNames = [...visibleFiles].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            expect(items.map((it) => it.name)).toEqual(expectedNames);
+            for (const it of items) {
+              expect(it.path).toBe(`raw/inbox/${it.name}`);
+              expect(it.name.startsWith("/")).toBe(false);
+              expect(it.path.startsWith("/")).toBe(false);
+              expect(it.path).not.toContain(root);
+              expect(it.path).not.toContain("\\");
+              expect(it.name.split("/").every((seg) => !seg.startsWith("."))).toBe(true);
+              expect(it.size).toBe(Buffer.byteLength(`content:${it.name}`));
+            }
+          } else {
+            await expect(listInboxFiles(ws)).rejects.toMatchObject({
+              code: PATH_OUTSIDE_WORKSPACE,
+            });
+            const status = await readWorkspaceStatus(ws);
+            expect(status.inbox).toEqual([]);
+            expect(status.warnings).toContainEqual(
+              expect.objectContaining({ code: PATH_OUTSIDE_WORKSPACE }),
+            );
+            expect(JSON.stringify(status.inbox)).not.toContain("secret.txt");
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("[I9, I10, ADR-0004, ADR-0058] enforces scheme validation, deduplication, no absolute path leakage, and URL pointer compatibility for addSource snapshots", async () => {
+    const root = await makeTempRoot();
+    const ws = path.join(root, "ws");
+    await initWorkspace({ workspaceRoot: ws, name: "Snapshot Prop WS" });
+
+    // Pure sanitizeOriginalFilename invariants
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.string({ maxLength: 80 }),
+          fc
+            .tuple(
+              fc.constantFrom("/Users/secret/", "C:\\Users\\secret\\", "../../private/"),
+              safeSegArb,
+              fc.constantFrom(".md", ".pdf", ""),
+            )
+            .map(([prefix, name, ext]) => `${prefix}${name}${ext}`),
+          fc.constantFrom("..", ".", "/", "\\", "C:", "C:\\", "a/b/..", "   "),
+        ),
+        (raw) => {
+          const sanitized = sanitizeOriginalFilename(raw);
+          if (sanitized !== undefined) {
+            expect(sanitized.length).toBeGreaterThan(0);
+            expect(sanitized.length).toBeLessThanOrEqual(200);
+            expect(sanitized.includes("/")).toBe(false);
+            expect(sanitized.includes("\\")).toBe(false);
+            expect(sanitized.includes("\0")).toBe(false);
+            expect(sanitized).not.toBe(".");
+            expect(sanitized).not.toBe("..");
+            expect(/^[A-Za-z]:/.test(sanitized)).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 200 },
+    );
+
+    const badSchemeUrlArb = fc.oneof(
+      safeSegArb.map((s) => `javascript:${s}`),
+      safeSegArb.map((s) => `file:///etc/${s}`),
+      safeSegArb.map((s) => `data:text/plain,${s}`),
+      safeSegArb.map((s) => `ftp://example.com/${s}`),
+      safeSegArb.map((s) => `vbscript:${s}`),
+      fc.constantFrom("", "   ", "not a url", "://missing-scheme"),
+    );
+
+    let seq = 0;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[A-Za-z0-9][A-Za-z0-9 .,_-]{3,40}$/),
+        safeSegArb,
+        safeSegArb,
+        fc.constantFrom("/Users/private-home/docs/", "C:\\PrivateVault\\files\\", "../../escape/"),
+        badSchemeUrlArb,
+        fc.boolean(),
+        async (bodyCore, slug, secretFolder, absPrefix, badUrl, useHttp) => {
+          const uniqueBody = `# Note ${++seq}\n\n${bodyCore}\n`;
+          const goodUrl = `${useHttp ? "http" : "https"}://example.com/${slug}/${seq}`;
+          const leakyOriginal = `${absPrefix}${secretFolder}/${slug}.md`;
+
+          // I9: reject invalid sourceUrl schemes cleanly without writing anything.
+          await expect(
+            addSource({
+              workspaceRoot: ws,
+              text: uniqueBody,
+              sourceUrl: badUrl,
+              originalFilename: leakyOriginal,
+            }),
+          ).rejects.toMatchObject({ code: SOURCE_URL_INVALID });
+
+          // I10: dry-run writes nothing.
+          const planned = await addSource({
+            workspaceRoot: ws,
+            text: uniqueBody,
+            sourceUrl: goodUrl,
+            originalFilename: leakyOriginal,
+            dryRun: true,
+          });
+          expect(planned.action).toBe("planned");
+          await expect(access(path.join(ws, planned.source.path))).rejects.toThrow();
+
+          // Real registration writes immutable snapshot, sanitizes filename, preserves source_url.
+          const reg = await addSource({
+            workspaceRoot: ws,
+            text: uniqueBody,
+            sourceUrl: goodUrl,
+            originalFilename: leakyOriginal,
+          });
+          expect(reg.action).toBe("registered");
+          expect(reg.source.kind).toBe("file");
+          expect(reg.source.source_url).toBe(goodUrl);
+          expect(reg.source.original_filename).toBe(`${slug}.md`);
+          expect(reg.source.original).toBe(`${slug}.md`);
+          expect(reg.source.sha256).toBe(sha256Hex(uniqueBody));
+          expect(await readFile(path.join(ws, reg.source.path), "utf8")).toBe(uniqueBody);
+
+          // ADR-0004: manifest never leaks private absolute prefixes or secret folder segments.
+          const manifestText = await readFile(path.join(ws, ".okfh/manifest.jsonl"), "utf8");
+          expect(manifestText).not.toContain("private-home");
+          expect(manifestText).not.toContain("PrivateVault");
+          expect(manifestText).not.toContain("../../escape");
+
+          // I10: identical text reuses existing entry.
+          const reused = await addSource({
+            workspaceRoot: ws,
+            text: uniqueBody,
+            sourceUrl: goodUrl,
+            originalFilename: `other-${slug}.md`,
+          });
+          expect(reused.action).toBe("reused");
+          expect(reused.source.id).toBe(reg.source.id);
+
+          // Backward compatibility: URL-only pointer keeps .url.md behavior.
+          const ptrUrl = `https://pointer.example/${slug}/${seq}`;
+          const ptr = await addSource({ workspaceRoot: ws, input: ptrUrl });
+          expect(ptr.action).toBe("registered");
+          expect(ptr.source.kind).toBe("url");
+          expect(ptr.source.original).toBe(ptrUrl);
+          expect(ptr.source.path).toMatch(/\.url\.md$/);
+          expect(ptr.source.source_url).toBeUndefined();
+          expect(ptr.source.original_filename).toBeUndefined();
+        },
+      ),
+      { numRuns: 12 },
+    );
+
+    const manifest = await readSourceManifest(ws);
+    expect(manifest.issues).toEqual([]);
   });
 });
