@@ -240,7 +240,7 @@ describe("@okf-harness/core pure-Node workspace recovery (ADR-0057)", () => {
 
           const targetRel = `wiki/topics/${initialFiles[0]?.[0]}.md`;
           if (mutationKind === "add") {
-            await writeWsFile(ws, `wiki/topics/extra-${extraName}.md`, extraContent);
+            await writeWsFile(ws, `wiki/topics/added-extra-${idx}-${extraName}.md`, extraContent);
           } else if (mutationKind === "modify") {
             await writeWsFile(ws, targetRel, `MUTATED:${extraContent}:extra-bytes`);
           } else if (mutationKind === "same-size-modify") {
@@ -398,12 +398,13 @@ describe("@okf-harness/core pure-Node workspace recovery (ADR-0057)", () => {
     await writeFile(path.join(outside, "secret.txt"), "top-secret\n", "utf8");
 
     // 1. Symlink escape inside workspace blocks initializeRecovery and createCheckpoint
+    let symIdx = 0;
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom("file-escape", "dir-escape", "broken-symlink", "symlink-loop"),
         safeSegArb,
         async (mode, name) => {
-          const ws = path.join(root, `sym-${mode}-${name}`);
+          const ws = path.join(root, `sym-${++symIdx}-${mode}-${name}`);
           await initWorkspace({ workspaceRoot: ws, name: "Sym Sec" });
           const linkPath = path.join(ws, "wiki/topics", name);
           if (mode === "file-escape") {
