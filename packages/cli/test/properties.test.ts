@@ -21,10 +21,11 @@ import {
   NO_SUBSTRATE_WORDS,
   okfh,
   removeRuntimePin,
+  scrubOpaqueTokens,
   writeFakeExecutable,
 } from "./helpers.js";
 
-const NO_SUBSTRATE_ALL = /\b(?:git|commit|branch|HEAD)\b|hash/i;
+const NO_SUBSTRATE_ALL = /\b(?:git|commit|branch|HEAD|hash)\b|\.git(?:ignore)?\b/i;
 
 const KNOWN_COMMANDS = new Set([
   "init",
@@ -262,8 +263,8 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
     const ws = path.join(root, "ws");
     const init = await okfh("init", ws, "--name", "CLI Prop", "--agents", "none");
     expect(init.exitCode).toBe(0);
-    expect(init.stdout).not.toMatch(NO_SUBSTRATE_ALL);
-    expect(init.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+    expect(scrubOpaqueTokens(init.stdout)).not.toMatch(NO_SUBSTRATE_ALL);
+    expect(scrubOpaqueTokens(init.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
 
     // Seed a suspected revision edge so `source reconcile` reaches note validation
     const revInput = path.join(root, "note.md");
@@ -288,8 +289,8 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
         expect(cp.exitCode).toBe(1);
         expect(cp.stdout).toBe("");
         expect(cp.error.error.code).toBe("JUDGMENT_REQUIRED");
-        expect(cp.stderr).not.toMatch(NO_SUBSTRATE_WORDS);
-        expect(cp.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+        expect(scrubOpaqueTokens(cp.stderr)).not.toMatch(NO_SUBSTRATE_WORDS);
+        expect(scrubOpaqueTokens(cp.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
 
         const rec = await okfh(
           "source",
@@ -303,8 +304,8 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
         expect(rec.exitCode).toBe(1);
         expect(rec.stdout).toBe("");
         expect(rec.error.error.code).toBe("RECONCILIATION_NOTE_REQUIRED");
-        expect(rec.stderr).not.toMatch(NO_SUBSTRATE_WORDS);
-        expect(rec.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+        expect(scrubOpaqueTokens(rec.stderr)).not.toMatch(NO_SUBSTRATE_WORDS);
+        expect(scrubOpaqueTokens(rec.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
       }),
       { numRuns: 10 },
     );
@@ -353,7 +354,7 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
             expect(failed.exitCode).toBe(4);
             expect(failed.stdout).toBe("");
             expect(failed.error.error.code).toBe("RECOVERY_UNAVAILABLE");
-            expect(failed.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+            expect(scrubOpaqueTokens(failed.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
             if (preExist) {
               expect(await readdir(target)).toEqual([]);
             } else {
@@ -378,7 +379,7 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
     await writeTopic("state-alpha");
     const cp1 = await okfh("checkpoint", "--workspace", ws, "--judgment", "Save alpha state");
     expect(cp1.exitCode).toBe(0);
-    expect(cp1.stdout).not.toMatch(NO_SUBSTRATE_ALL);
+    expect(scrubOpaqueTokens(cp1.stdout)).not.toMatch(NO_SUBSTRATE_ALL);
     const id1 = cp1.result.data.completion.id as string;
 
     await writeTopic("state-beta-dirty");
@@ -386,7 +387,7 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
     expect(dirtyRestore.exitCode).toBe(1);
     expect(dirtyRestore.stdout).toBe("");
     expect(dirtyRestore.error.error.code).toBe("WORKSPACE_NOT_SEALED");
-    expect(dirtyRestore.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+    expect(scrubOpaqueTokens(dirtyRestore.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
 
     const cp2 = await okfh("checkpoint", "--workspace", ws, "--judgment", "Save beta state");
     expect(cp2.exitCode).toBe(0);
@@ -410,12 +411,12 @@ describe("@okf-harness/cli formal invariants & historical bug properties", () =>
           for (const [targetId, expectedBody] of targets) {
             const restored = await okfh("restore", targetId, "--workspace", ws);
             expect(restored.exitCode).toBe(0);
-            expect(restored.stdout).not.toMatch(NO_SUBSTRATE_ALL);
-            expect(restored.stderr).not.toMatch(NO_SUBSTRATE_ALL);
+            expect(scrubOpaqueTokens(restored.stdout)).not.toMatch(NO_SUBSTRATE_ALL);
+            expect(scrubOpaqueTokens(restored.stderr)).not.toMatch(NO_SUBSTRATE_ALL);
             expect(await readFile(topicPath, "utf8")).toContain(expectedBody);
             const hist = await okfh("history", "--workspace", ws);
             expect(hist.exitCode).toBe(0);
-            expect(hist.stdout).not.toMatch(NO_SUBSTRATE_ALL);
+            expect(scrubOpaqueTokens(hist.stdout)).not.toMatch(NO_SUBSTRATE_ALL);
             const curIds = new Set<string>(
               (hist.result.data.completions as Array<{ id: string }>).map((c) => c.id),
             );

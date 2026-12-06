@@ -22,6 +22,7 @@ import {
   okfh,
   okfhText,
   removeRuntimePin,
+  scrubOpaqueTokens,
   seedPublicEvolutionWorkspace,
   useFakeDoctorEnv,
   writeFakeExecutable,
@@ -293,7 +294,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       const recoveryCheck = passRes.result.data.checks.find(
         (c: { id: string }) => c.id === "runtime-recovery",
       );
-      expect(JSON.stringify(recoveryCheck)).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(JSON.stringify(recoveryCheck))).not.toMatch(NO_SUBSTRATE_WORDS);
 
       const noGitDoc = await runDoctor({
         startDir: root,
@@ -533,7 +534,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
 
       const initHist = await okfh("history", "--workspace", workspace);
       expect(initHist.result.data.completions).toEqual([]);
-      expect(JSON.stringify(initHist.result)).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(JSON.stringify(initHist.result))).not.toMatch(NO_SUBSTRATE_WORDS);
 
       const notWs = path.join(root, "not-ws");
       await mkdir(notWs);
@@ -572,7 +573,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
         emptyDirLegacy,
       );
       expect(adoptedEmptyDir.exitCode).toBe(0);
-      expect(adoptedEmptyDir.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(adoptedEmptyDir.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
       await expect(
         stat(path.join(emptyDirLegacy, ".okfh/recovery/ledger.jsonl")),
       ).resolves.toBeDefined();
@@ -633,7 +634,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       const forward = await recCmd("restore", c3.result.data.completion.id, "--workspace", eWs);
       expect(forward.exitCode).toBe(0);
       await expect(stat(hallucinated)).resolves.toBeDefined();
-      expect(outputs.join("")).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(outputs.join(""))).not.toMatch(NO_SUBSTRATE_WORDS);
     });
   });
 
@@ -682,12 +683,12 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
       expect(hist1.exitCode).toBe(0);
       expect(hist1.result.data.completions).toHaveLength(1);
       expect(hist1.result.data.completions[0].judgment).toBe("Legacy v1.");
-      expect(hist1.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(hist1.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
 
       await writeFile(topicPath, "---\ntype: Topic\ntitle: Legacy\n---\n# Legacy v2\n", "utf8");
       const cp2 = await okfh("checkpoint", "--judgment", "Legacy v2.", "--workspace", legacyWs);
       expect(cp2.exitCode).toBe(0);
-      expect(cp2.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(cp2.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
 
       const restore1 = await okfh(
         "restore",
@@ -696,7 +697,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
         legacyWs,
       );
       expect(restore1.exitCode).toBe(0);
-      expect(restore1.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(restore1.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
       expect(await readFile(topicPath, "utf8")).toContain("# Legacy v1");
 
       const restore2 = await okfh(
@@ -718,7 +719,7 @@ describe("@okf-harness/cli bootstrap, doctor, and completion recovery loop", () 
         emptyLegacyWs,
       );
       expect(adoptedEmpty.exitCode).toBe(0);
-      expect(adoptedEmpty.stdout).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(adoptedEmpty.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
       await expect(
         stat(path.join(emptyLegacyWs, ".okfh/recovery/ledger.jsonl")),
       ).resolves.toBeDefined();

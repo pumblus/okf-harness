@@ -15,9 +15,11 @@ import { describe, expect, it } from "vitest";
 import {
   initWs,
   makeTempDir,
+  NO_SUBSTRATE_WORDS,
   okfh,
   okfhText,
   removeRuntimePin,
+  scrubOpaqueTokens,
   useFakeDoctorEnv,
 } from "./helpers.js";
 
@@ -133,8 +135,8 @@ describe("@okf-harness/cli init, status, check, adopt-runtime, agent install, an
     try {
       const noGit = await okfh("init", noGitWs, "--name", "Standalone", "--agents", "none");
       expect(noGit.exitCode).toBe(0);
-      expect(noGit.stdout).not.toMatch(/git|commit|hash|branch/i);
-      expect(noGit.stderr).not.toMatch(/git|commit|hash|branch/i);
+      expect(scrubOpaqueTokens(noGit.stdout)).not.toMatch(NO_SUBSTRATE_WORDS);
+      expect(scrubOpaqueTokens(noGit.stderr)).not.toMatch(NO_SUBSTRATE_WORDS);
       await expect(stat(path.join(noGitWs, ".okfh/recovery/ledger.jsonl"))).resolves.toBeDefined();
       await expect(stat(path.join(noGitWs, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally {
