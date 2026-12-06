@@ -158,7 +158,7 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
         ".url.md",
         manifest.entries,
       );
-      return commitSource(workspaceRoot, config, options.input, dryRun, contents, {
+      return await commitSource(workspaceRoot, config, options.input, dryRun, contents, {
         id: nextSourceId(manifest.entries, now),
         kind: "url",
         original,
@@ -194,7 +194,7 @@ export async function addSource(options: AddSourceOptions): Promise<SourceAddRes
       return { workspaceRoot, input: options.input, action: "reused", dryRun, source: existing };
     const original = path.basename(sourcePath);
     const ext = path.extname(original);
-    return commitSource(workspaceRoot, config, options.input, dryRun, contents, {
+    return await commitSource(workspaceRoot, config, options.input, dryRun, contents, {
       id: nextSourceId(manifest.entries, now),
       kind: "file",
       original,
