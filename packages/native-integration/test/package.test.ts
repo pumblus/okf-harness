@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import plugin from "../src/opencode.js";
 
@@ -47,41 +48,67 @@ describe("@pumblus/okf-harness package", () => {
     );
   });
 
-  it("syncs managed OpenCode host skill, retires managed legacy skill, and preserves user skills", async () => {
+  it("[b620d0d] preserves arbitrary user files during legacy cleanup and never overwrites unmanaged OpenCode skills", async () => {
     const tempRoot = await mkdtemp(path.join(tmpdir(), "okfh-opencode-"));
     try {
-      const cfgDir = path.join(tempRoot, "opencode");
-      process.env.OPENCODE_CONFIG_DIR = cfgDir;
-      const legacySkill = path.join(cfgDir, "skills/okf-harness-bootstrap/SKILL.md");
-      const legacyNote = path.join(path.dirname(legacySkill), "notes.md");
-      await mkdir(path.dirname(legacySkill), { recursive: true });
-      await writeFile(
-        legacySkill,
-        '---\nname: okf-harness-bootstrap\nmetadata:\n  okf-harness-managed: "true"\n---\n',
-      );
-      await writeFile(legacyNote, "keep me\n");
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(fc.stringMatching(/^[a-z][a-z0-9_-]{1,10}\.md$/), {
+            minLength: 1,
+            maxLength: 3,
+          }),
+          fc.string({ minLength: 1, maxLength: 60 }),
+          fc.string({ minLength: 1, maxLength: 60 }),
+          fc.boolean(),
+          async (rawNames, noteBody, customBody, spoofBodyMarker) => {
+            const userNames = [...new Set(rawNames)];
+            const cfgDir = await mkdtemp(path.join(tempRoot, "managed-"));
+            process.env.OPENCODE_CONFIG_DIR = cfgDir;
+            const legacyDir = path.join(cfgDir, "skills/okf-harness-bootstrap");
+            const legacySkill = path.join(legacyDir, "SKILL.md");
+            await mkdir(legacyDir, { recursive: true });
+            await writeFile(
+              legacySkill,
+              '---\nname: okf-harness-bootstrap\nmetadata:\n  okf-harness-managed: "true"\n---\n',
+            );
+            for (const name of userNames) {
+              await writeFile(path.join(legacyDir, name), `${name}:${noteBody}`);
+            }
 
-      expect(await plugin()).toEqual({});
-      expect(await readFile(path.join(cfgDir, "skills/okf-harness/SKILL.md"), "utf8")).toContain(
-        "npx @okf-harness/setup@latest launch",
-      );
-      await expect(stat(legacySkill)).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(readFile(legacyNote, "utf8")).resolves.toBe("keep me\n");
+            expect(await plugin()).toEqual({});
+            expect(
+              await readFile(path.join(cfgDir, "skills/okf-harness/SKILL.md"), "utf8"),
+            ).toContain("npx @okf-harness/setup@latest launch");
+            await expect(stat(legacySkill)).rejects.toMatchObject({ code: "ENOENT" });
+            for (const name of userNames) {
+              expect(await readFile(path.join(legacyDir, name), "utf8")).toBe(
+                `${name}:${noteBody}`,
+              );
+            }
 
-      const customCfg = path.join(tempRoot, "opencode-custom");
-      process.env.OPENCODE_CONFIG_DIR = customCfg;
-      const customLegacy = path.join(customCfg, "skills/okf-harness-bootstrap/SKILL.md");
-      const customMain = path.join(customCfg, "skills/okf-harness/SKILL.md");
-      await mkdir(path.dirname(customLegacy), { recursive: true });
-      await mkdir(path.dirname(customMain), { recursive: true });
-      await writeFile(
-        customLegacy,
-        '---\nname: custom\n---\n\nExample: okf-harness-managed: "true"\n',
+            // Unmanaged user skills (even with body text spoofing the marker) must remain untouched
+            const customCfg = await mkdtemp(path.join(tempRoot, "custom-"));
+            process.env.OPENCODE_CONFIG_DIR = customCfg;
+            const customLegacy = path.join(customCfg, "skills/okf-harness-bootstrap/SKILL.md");
+            const customMain = path.join(customCfg, "skills/okf-harness/SKILL.md");
+            await mkdir(path.dirname(customLegacy), { recursive: true });
+            await mkdir(path.dirname(customMain), { recursive: true });
+            const legacyContent = spoofBodyMarker
+              ? `---\nname: custom\n---\n\n  okf-harness-managed: "true"\n${customBody}\n`
+              : `---\nname: custom\n---\n\n${customBody}\n`;
+            const mainContent = spoofBodyMarker
+              ? `---\nname: okf-harness\n---\n\n  okf-harness-managed: "true"\n${customBody}\n`
+              : `---\nname: okf-harness\n---\n\n${customBody}\n`;
+            await writeFile(customLegacy, legacyContent);
+            await writeFile(customMain, mainContent);
+
+            await plugin();
+            expect(await readFile(customLegacy, "utf8")).toBe(legacyContent);
+            expect(await readFile(customMain, "utf8")).toBe(mainContent);
+          },
+        ),
+        { numRuns: 15 },
       );
-      await writeFile(customMain, "---\nname: okf-harness\n---\n\ncustom\n");
-      await plugin();
-      await expect(readFile(customLegacy, "utf8")).resolves.toContain("name: custom");
-      await expect(readFile(customMain, "utf8")).resolves.toContain("custom");
     } finally {
       await rm(tempRoot, { force: true, recursive: true });
     }

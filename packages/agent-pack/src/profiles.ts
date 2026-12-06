@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
+import { access, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -62,8 +63,9 @@ export async function findExecutable(
   name: string,
   env: NodeJS.ProcessEnv = process.env,
   accept: (executablePath: string) => boolean = () => true,
+  pathDelimiter: string = path.delimiter,
 ): Promise<string | undefined> {
-  const dirs = (env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean);
+  const dirs = (env.PATH ?? env.Path ?? "").split(pathDelimiter).filter(Boolean);
   const rawExts = env.PATHEXT ?? (process.platform === "win32" ? ".EXE;.CMD;.BAT;.COM" : "");
   const exts = [
     "",
@@ -144,12 +146,120 @@ type GlobalProbeOptions = {
   runtimePlatform?: NodeJS.Platform | string | undefined;
 };
 
+const NPMRC_OVERRIDE_RE = /^\s*(?:prefix|globalconfig)\s*=/im;
+const WIN_MSI_PREFIX_RE = /^\s*prefix\s*=\s*\$\{APPDATA\}[\\/]npm\s*$/i;
+
+async function hasNpmrcOverride(rcPath: string): Promise<"none" | "override" | "error"> {
+  try {
+    const txt = await readFile(rcPath, "utf8");
+    return NPMRC_OVERRIDE_RE.test(txt) ? "override" : "none";
+  } catch (e) {
+    return nodeErrorCode(e) === "ENOENT" ? "none" : "error";
+  }
+}
+
+export async function fastDetectGlobalPackageVersion(
+  packageName: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform | string,
+  host: { execPath: string; platform: NodeJS.Platform | string } = {
+    execPath: process.execPath,
+    platform: process.platform,
+  },
+): Promise<{ hit: true; version: string | undefined } | { hit: false }> {
+  if (platform !== host.platform) return { hit: false };
+  let appData: string | undefined;
+  for (const [k, v] of Object.entries(env)) {
+    if (
+      /^(?:prefix|destdir|npm_config_(?:prefix|global_prefix|userconfig|globalconfig))$/i.test(k) &&
+      v?.trim()
+    )
+      return { hit: false };
+    if (k.toLowerCase() === "appdata") appData = v;
+  }
+  const sep = platform === "win32" ? ";" : ":";
+  const npmPath = await findExecutable("npm", env, undefined, sep);
+  if (!npmPath) return { hit: true, version: undefined };
+  const [npmReal, nodeReal] = await Promise.all([
+    realpath(npmPath).catch(() => npmPath),
+    realpath(host.execPath).catch(() => host.execPath),
+  ]);
+  const nodeDir = path.dirname(nodeReal);
+  const nodePrefix = platform === "win32" ? nodeDir : path.resolve(nodeDir, "..");
+  const matchesHostNpm =
+    platform === "win32"
+      ? path.dirname(npmReal).toLowerCase() === nodeDir.toLowerCase() ||
+        npmReal
+          .toLowerCase()
+          .startsWith(`${path.join(nodeDir, "node_modules").toLowerCase()}${path.sep}`)
+      : npmReal.startsWith(`${path.join(nodePrefix, "lib", "node_modules")}${path.sep}`);
+  if (!matchesHostNpm) return { hit: false };
+
+  const home =
+    [env.HOME, env.USERPROFILE].find((v) => v !== undefined && v.trim().length > 0) ?? homedir();
+  const userNpmrc = path.join(path.resolve(home), ".npmrc");
+  const pkgParts = packageName.split("/");
+  let manifestPath: string;
+  let globalNpmrc: string;
+
+  if (platform === "win32") {
+    const builtinPath = path.join(nodeDir, "node_modules", "npm", "npmrc");
+    let builtinOverrides: string[] = [];
+    try {
+      const txt = await readFile(builtinPath, "utf8");
+      builtinOverrides = txt.split(/\r?\n/).filter((l) => NPMRC_OVERRIDE_RE.test(l));
+    } catch (e) {
+      if (nodeErrorCode(e) !== "ENOENT") return { hit: false };
+    }
+    if (builtinOverrides.length === 0) {
+      globalNpmrc = path.join(nodeDir, "etc", "npmrc");
+      manifestPath = path.join(nodeDir, "node_modules", ...pkgParts, "package.json");
+    } else if (builtinOverrides.every((l) => WIN_MSI_PREFIX_RE.test(l)) && appData?.trim()) {
+      const appdataPrefix = path.join(appData, "npm");
+      globalNpmrc = path.join(appdataPrefix, "etc", "npmrc");
+      manifestPath = path.join(appdataPrefix, "node_modules", ...pkgParts, "package.json");
+    } else {
+      return { hit: false };
+    }
+  } else {
+    if (
+      (await hasNpmrcOverride(path.join(nodePrefix, "lib", "node_modules", "npm", "npmrc"))) !==
+      "none"
+    )
+      return { hit: false };
+    globalNpmrc = path.join(nodePrefix, "etc", "npmrc");
+    manifestPath = path.join(nodePrefix, "lib", "node_modules", ...pkgParts, "package.json");
+  }
+
+  for (const rcPath of [userNpmrc, globalNpmrc]) {
+    if ((await hasNpmrcOverride(rcPath)) !== "none") return { hit: false };
+  }
+
+  try {
+    const parsed = JSON.parse(await readFile(manifestPath, "utf8")) as { version?: unknown };
+    return typeof parsed.version === "string"
+      ? { hit: true, version: parsed.version }
+      : { hit: false };
+  } catch (e) {
+    return nodeErrorCode(e) === "ENOENT" ? { hit: true, version: undefined } : { hit: false };
+  }
+}
+
 export async function detectGlobalPackageVersion(
   packageName: string,
   options: GlobalProbeOptions = {},
 ): Promise<string | undefined> {
+  const platform = options.runtimePlatform ?? process.platform;
+  if (options.runCommand === undefined || options.runCommand === defaultProbeRunner) {
+    const fast = await fastDetectGlobalPackageVersion(
+      packageName,
+      options.env ?? process.env,
+      platform,
+    );
+    if (fast.hit) return fast.version;
+  }
   const run = options.runCommand ?? defaultProbeRunner;
-  const shell = shouldUseWindowsShell(options.runtimePlatform ?? process.platform, "npm");
+  const shell = shouldUseWindowsShell(platform, "npm");
   try {
     const res = await run("npm", ["ls", "-g", packageName, "--json", "--depth=0"], {
       ...(options.env === undefined ? {} : { env: options.env }),

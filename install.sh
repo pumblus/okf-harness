@@ -13,4 +13,8 @@ if ! node -e 'const major = Number.parseInt(process.versions.node.split(".")[0],
   exit 1
 fi
 
+if [ ! -t 0 ] && [ -r /dev/tty ] && (exec < /dev/tty) 2>/dev/null; then
+  exec npx --yes @okf-harness/setup@latest "$@" < /dev/tty
+fi
+
 exec npx --yes @okf-harness/setup@latest "$@"

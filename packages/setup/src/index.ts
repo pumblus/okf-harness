@@ -25,7 +25,7 @@ export type SetupAgentId = NativeIntegrationId;
 export type SetupIo = {
   writeOut: (c: string) => void;
   writeErr: (c: string) => void;
-  readLine?: (prompt: string) => Promise<string>;
+  readLine?: (prompt: string) => Promise<string | null>;
 };
 export type SetupCommandResult = Awaited<ReturnType<ProbeRunner>>;
 export type RunSetupCommand = (
@@ -55,17 +55,14 @@ export type SetupRunResult = {
   outcome?: RuntimeLauncherOutcome;
 };
 
-type AgentSelection =
-  | { kind: "default" }
-  | { kind: "auto" }
-  | { kind: "explicit"; agents: Set<SetupAgentId> };
 type SetupArgs = {
   cleanupOnly: boolean;
   dryRun: boolean;
   verifyRemote: boolean;
   yes: boolean;
-  selection: AgentSelection;
+  explicitAgents?: Set<SetupAgentId>;
 };
+class SetupAbortedError extends Error {}
 
 const pkgJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
   version: string;
@@ -90,20 +87,35 @@ const runProbe =
       env,
       shell: opts.shell,
     });
+const shadowProbe = (
+  runCommand: RunSetupCommand,
+  env: NodeJS.ProcessEnv,
+): ProbeRunner | undefined =>
+  runCommand === runCommandDefault ? undefined : runProbe(runCommand, env);
+const readLineFromStdin = (prompt: string): Promise<string | null> => {
+  if (process.stdin.readableEnded || process.stdin.destroyed) return Promise.resolve(null);
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const ac = new AbortController();
+  const onClose = () => ac.abort();
+  rl.once("close", onClose);
+  return rl
+    .question(prompt, { signal: ac.signal })
+    .catch((e: unknown) => {
+      if (ac.signal.aborted || pack.nodeErrorCode(e) === "ABORT_ERR") return null;
+      throw e;
+    })
+    .finally(() => {
+      rl.off("close", onClose);
+      rl.close();
+    });
+};
 
 export async function runSetup(
   argv: string[] = process.argv,
   io: SetupIo = {
     writeOut: (c) => process.stdout.write(c),
     writeErr: (c) => process.stderr.write(c),
-    readLine: async (prompt) => {
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        return await rl.question(prompt);
-      } finally {
-        rl.close();
-      }
-    },
+    readLine: readLineFromStdin,
   },
   options: RunSetupOptions = {},
 ): Promise<SetupRunResult> {
@@ -162,10 +174,18 @@ export async function runSetup(
       runCommand,
       runtimePlatform,
     };
-    exitCode = Math.max(
-      await clearShadowingGlobalInstalls(ctx),
-      await installSelectedNativeIntegrations(ctx),
-    );
+    try {
+      exitCode = Math.max(
+        await clearShadowingGlobalInstalls(ctx),
+        await installSelectedNativeIntegrations(ctx),
+      );
+    } catch (e) {
+      if (!(e instanceof SetupAbortedError)) throw e;
+      writeErr(
+        "Setup confirmation aborted: stdin is closed or non-interactive. Re-run in an interactive terminal or pass --yes for non-interactive setup.\n",
+      );
+      exitCode = 1;
+    }
   }
   return { exitCode, stdout: stdout.join(""), stderr: stderr.join("") };
 }
@@ -322,9 +342,7 @@ async function createSetupPlan(
       const selected =
         !options.cleanupOnly &&
         detected &&
-        (options.selection.kind === "explicit"
-          ? options.selection.agents.has(p.id)
-          : p.defaultSelected);
+        (options.explicitAgents ? options.explicitAgents.has(p.id) : p.defaultSelected);
       return {
         id: p.id,
         label: p.label,
@@ -346,7 +364,7 @@ async function createSetupPlan(
     pack.findExecutable("git", options.env),
     pack.detectShadowingGlobalInstalls({
       ...options,
-      runCommand: runProbe(options.runCommand, options.env),
+      runCommand: shadowProbe(options.runCommand, options.env),
     }),
   ]);
   const warnings =
@@ -471,7 +489,7 @@ async function clearShadowingGlobalInstalls(options: SetupExecContext): Promise<
   }
   const remaining = await pack.detectShadowingGlobalInstalls({
     ...options,
-    runCommand: runProbe(options.runCommand, options.env),
+    runCommand: shadowProbe(options.runCommand, options.env),
   });
   if (remaining.length === 0) options.io.writeOut("Shadowing global install cleanup verified.\n");
   else {
@@ -588,8 +606,15 @@ async function installSelectedNativeIntegrations(options: SetupExecContext): Pro
 }
 
 const confirmYes = async (io: SetupIo, prompt: string): Promise<boolean> => {
-  if (!io.readLine) return false;
-  const a = (await io.readLine(prompt)).trim().toLowerCase();
+  if (!io.readLine) throw new SetupAbortedError();
+  let raw: string | null | undefined;
+  try {
+    raw = await io.readLine(prompt);
+  } catch {
+    throw new SetupAbortedError();
+  }
+  if (typeof raw !== "string") throw new SetupAbortedError();
+  const a = raw.trim().toLowerCase();
   return a === "" || a === "y" || a === "yes";
 };
 
@@ -768,27 +793,22 @@ function parseCommandArgs(
   } catch (e) {
     return { error: e instanceof Error ? e.message : "Invalid setup options." };
   }
-  let selection: AgentSelection | undefined = { kind: "default" };
+  let explicitAgents: Set<SetupAgentId> | undefined;
   const rawAgents = typeof values.agents === "string" ? values.agents : undefined;
-  if (rawAgents !== undefined) {
-    if (rawAgents === "auto") selection = { kind: "auto" };
-    else {
-      const agents = new Set<SetupAgentId>();
-      const validIds = new Set<string>(
-        pack.supportedNativeIntegrationProfiles.map((p: NativeIntegrationProfile) => p.id),
-      );
-      for (const val of rawAgents.split(",").map((s) => s.trim())) {
-        if (!validIds.has(val)) {
-          selection = undefined;
-          break;
-        }
-        agents.add(val as SetupAgentId);
-      }
-      selection = selection && agents.size > 0 ? { kind: "explicit", agents } : undefined;
+  if (rawAgents !== undefined && rawAgents !== "auto") {
+    const agents = new Set<SetupAgentId>();
+    const validIds = new Set<string>(
+      pack.supportedNativeIntegrationProfiles.map((p: NativeIntegrationProfile) => p.id),
+    );
+    for (const val of rawAgents.split(",").map((s) => s.trim())) {
+      if (!validIds.has(val))
+        return {
+          error: "Setup agents must be: auto, claude, codex, opencode, pi, hermes, openclaw.",
+        };
+      agents.add(val as SetupAgentId);
     }
+    explicitAgents = agents;
   }
-  if (!selection)
-    return { error: "Setup agents must be: auto, claude, codex, opencode, pi, hermes, openclaw." };
   return {
     kind: "setup",
     args: {
@@ -796,7 +816,7 @@ function parseCommandArgs(
       dryRun: values["dry-run"] === true,
       verifyRemote: values["verify-remote"] === true,
       yes: values.yes === true,
-      selection,
+      ...(explicitAgents ? { explicitAgents } : {}),
     },
   };
 }

@@ -1,4 +1,4 @@
-import { mkdir, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
   BootstrapAgent,
@@ -238,7 +238,7 @@ export function registerWorkspaceCommands(
     "Report OKF Harness workspace status.",
     [["--workspace <path>"], ["--json"]],
     async (_args, options) => {
-      const res = await core.readWorkspaceStatus(await resWs(options));
+      const { status: res, sources } = await readWorkspaceStatusWithSources(await resWs(options));
       const { done } = makeEmit(io, setExitCode, options.json === true);
       const data = {
         initialized: res.initialized,
@@ -254,7 +254,7 @@ export function registerWorkspaceCommands(
         },
       };
       const ok = res.initialized && res.check.status !== "blocked";
-      done(ok, "status", res.workspaceRoot, data, [await workspaceNextStep(res)], res.warnings);
+      done(ok, "status", res.workspaceRoot, data, [workspaceNextStep(res, sources)], res.warnings);
     },
   );
 
@@ -265,13 +265,13 @@ export function registerWorkspaceCommands(
     [["--workspace <path>"], ["--json"]],
     async (_args, options) => {
       const ws = await resWs(options);
-      const st = await core.readWorkspaceStatus(ws);
+      const { status: st, sources } = await readWorkspaceStatusWithSources(ws);
       const { done, bad } = makeEmit(io, setExitCode, options.json === true);
       if (!st.initialized) {
         const msg = "Workspace is not initialized. Run okfh init first.";
         return bad("check", "WORKSPACE_NOT_INITIALIZED", msg, [NEXT_INIT_WS], st.workspaceRoot);
       }
-      done(st.check.status !== "blocked", "check", ws, st.check, [await workspaceNextStep(st)]);
+      done(st.check.status !== "blocked", "check", ws, st.check, [workspaceNextStep(st, sources)]);
     },
   );
 
@@ -340,12 +340,51 @@ export function humanCheck(envelope: JsonEnvelope): string {
   return `${rows.join("\n")}\n${envelope.next[0] ? `Next: ${envelope.next[0]}\n` : ""}`;
 }
 
-async function workspaceNextStep(st: WorkspaceStatus): Promise<string> {
+async function readWorkspaceStatusWithSources(workspaceRootInput: string): Promise<{
+  status: WorkspaceStatus;
+  sources: ReadonlyArray<{ kind: string }>;
+}> {
+  const snapshot = await core.readWorkspaceSnapshot(workspaceRootInput);
+  const lint = await core.lintWorkspaceFromSnapshot(snapshot);
+  const check = core.checkLintResult(lint, core.checkCurrencyFromSnapshot(snapshot, lint));
+  if (!snapshot.config) {
+    const initialized = await lstat(path.join(snapshot.workspaceRoot, "okfh.config.yaml")).then(
+      () => true,
+      (e) => core.errorCode(e) !== "ENOENT" && core.errorCode(e) !== "ENOTDIR",
+    );
+    return {
+      status: {
+        workspaceRoot: snapshot.workspaceRoot,
+        initialized,
+        wikiFiles: 0,
+        concepts: 0,
+        lint,
+        check,
+        warnings: [],
+      },
+      sources: [],
+    };
+  }
+  return {
+    status: {
+      workspaceRoot: snapshot.workspaceRoot,
+      initialized: true,
+      name: snapshot.config.workspace.name,
+      wikiFiles: snapshot.files.length,
+      concepts: snapshot.conceptCount,
+      lint,
+      check,
+      warnings: [],
+    },
+    sources: snapshot.manifestEntries,
+  };
+}
+
+function workspaceNextStep(st: WorkspaceStatus, sources: ReadonlyArray<{ kind: string }>): string {
   if (!st.initialized) return NEXT_INIT_WS;
   if (st.check.status === "blocked") return NEXT_FIX_OKF;
   if (st.check.status === "needs_attention")
     return "Ask your agent to handle the check findings before answering from this workspace.";
-  const sources = (await core.listSources({ workspaceRoot: st.workspaceRoot })).sources;
   if (sources.length === 0)
     return "Ask your agent to add one local source file, such as a PDF or Markdown note, to this workspace.";
   if (!sources.some((s) => s.kind === "file"))

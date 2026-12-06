@@ -43,7 +43,6 @@ export type RunDoctorOptions = {
   runExecutable?: RunExecutable | undefined;
   readBootstrapStatus?: typeof readBootstrapAgentStatus | undefined;
 };
-export type DoctorResult = Awaited<ReturnType<typeof runDoctor>>;
 
 const chk = (
   id: string,

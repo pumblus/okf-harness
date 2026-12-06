@@ -46,7 +46,17 @@ export type RenderedAgentAdapter = ReturnType<typeof renderAgentAdapter>;
 export type RenderedBootstrapDistribution = ReturnType<typeof renderPortableAgent>;
 export type InstallAgentAdaptersResult = Awaited<ReturnType<typeof installAgentAdapters>>;
 export type BootstrapLifecycleResult = Awaited<ReturnType<typeof installBootstrapAgent>>;
-type BootstrapStatusExtra = {
+export type BootstrapStatus = {
+  agent: BootstrapAgent;
+  skillName: string;
+  targetDirectory: string;
+  skillDirectory: string;
+  skillPath: string;
+  state: BootstrapStatusState;
+  expectedVersion: string;
+  managed: boolean;
+  detection: BootstrapAgentDetection;
+  next: string[];
   actualVersion?: string;
   entrypoint?: string;
   versionDrift?: BootstrapVersionDrift;
@@ -54,7 +64,6 @@ type BootstrapStatusExtra = {
   conflictPath?: string;
   blockedPath?: string;
 };
-export type BootstrapStatus = Awaited<ReturnType<typeof readBootstrapAgentStatus>>;
 
 const pkgJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
   version: string;
@@ -280,16 +289,17 @@ function mergeRootGuidance(
   return { contents: `${existing}${sep}${block}\n`, action: "inserted" };
 }
 
-export async function readBootstrapAgentStatus(options: BootstrapAgentOptions) {
+export async function readBootstrapAgentStatus(
+  options: BootstrapAgentOptions,
+): Promise<BootstrapStatus> {
   const target = resolveBootstrapTarget(options);
   const detection = await detectBootstrapAgent(options);
   const p = prof.bootstrapAgentProfiles[target.agent];
   const mkStatus = (
     state: BootstrapStatusState,
     managed: boolean,
-    extra: BootstrapStatusExtra = {},
-  ) => ({
-    ...({} as BootstrapStatusExtra),
+    extra: Partial<BootstrapStatus> = {},
+  ): BootstrapStatus => ({
     agent: target.agent,
     skillName: prof.skillName,
     targetDirectory: target.targetDirectory,
@@ -341,7 +351,7 @@ export async function readBootstrapAgentStatus(options: BootstrapAgentOptions) {
   const actualVersion = fmMeta(fm, "okf-harness-version");
   const entrypoint = fmMeta(fm, "okf-harness-entrypoint");
   const skillAgent = fmMeta(fm, "okf-harness-agent");
-  const verExtra: BootstrapStatusExtra = {
+  const verExtra: Partial<BootstrapStatus> = {
     ...(actualVersion === undefined ? {} : { actualVersion }),
     ...(entrypoint === undefined ? {} : { entrypoint }),
   };
@@ -554,7 +564,7 @@ async function checkBootstrapTargetPaths(target: ReturnType<typeof resolveBootst
   return undefined;
 }
 
-function computeDrift(actual: string | undefined, expected: string): BootstrapVersionDrift {
+export function computeDrift(actual: string | undefined, expected: string): BootstrapVersionDrift {
   if (!actual || !/^\d+(?:\.\d+)*$/.test(actual) || !/^\d+(?:\.\d+)*$/.test(expected))
     return "unknown";
   const a = actual.split(".").map(Number);

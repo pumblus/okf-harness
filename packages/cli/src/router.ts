@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentAdapter, AgentInstallTarget } from "@okf-harness/agent-pack";
 import * as pack from "@okf-harness/agent-pack";
@@ -57,7 +56,6 @@ class CliCommandBuilder {
     this.desc = text;
     return this;
   };
-  storeOptionsAsProperties = (_val = false): this => this;
   option = (flags: string, _d: string, parse?: (v: string) => unknown): this =>
     this.addOpt(flags, false, parse);
   requiredOption = (flags: string, _d: string, parse?: (v: string) => unknown): this =>
@@ -94,9 +92,6 @@ export class CliProgram {
   }
   description(d: string): this {
     this.progDesc = d;
-    return this;
-  }
-  exitOverride(): this {
     return this;
   }
   command(template: string): CliCommandBuilder {
@@ -197,7 +192,6 @@ export class CliProgram {
   }
 }
 
-export { CliProgram as Command };
 export type HumanRenderer = (envelope: JsonEnvelope) => string;
 const humanRenderers = new Map<string, HumanRenderer>();
 export const registerHumanRenderer = (command: string, renderer: HumanRenderer): void => {
@@ -291,7 +285,7 @@ export type NormalizedCliError = {
 export function handleCliError(
   error: unknown,
   io: CliIo,
-  options: { command: string; json: boolean; capturedStderr?: string },
+  options: { command: string; json: boolean },
 ): number {
   const { command, json } = options;
   if (error instanceof core.WorkspaceInitError) {
@@ -315,12 +309,7 @@ export function handleCliError(
   if (isUsageError(error)) {
     if (json)
       writeCliError(io, { command, error: { code: error.code, message: error.message }, json });
-    else
-      io.writeErr(
-        options.capturedStderr && options.capturedStderr.length > 0
-          ? options.capturedStderr
-          : `${error.message}\n`,
-      );
+    else io.writeErr(`${error.message}\n`);
     return error.exitCode;
   }
   const message = error instanceof Error ? error.message : "Unknown error.";
@@ -489,8 +478,7 @@ export async function createWorkspaceRefreshHint(
     options.executableOnPath ??
     (async (exe, ctx) => {
       const sep = ctx.runtimePlatform === "win32" ? ";" : ":";
-      const pathVal = (ctx.env.PATH ?? "").split(sep).join(path.delimiter);
-      return (await pack.findExecutable(exe, { ...ctx.env, PATH: pathVal })) !== undefined;
+      return (await pack.findExecutable(exe, ctx.env, undefined, sep)) !== undefined;
     });
   const base = { agentClient: options.agentClient, workspacePath };
   if (!(await checkPath(executable, { runtimePlatform, env }))) {

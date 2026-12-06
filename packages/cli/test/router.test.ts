@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { humanCheck, registerWorkspaceCommands } from "../src/index.js";
 import {
   type CliIo,
-  Command,
+  CliProgram,
   type CommandDeclaration,
   createWorkspaceRefreshHint,
   defineCommand,
@@ -30,7 +30,7 @@ const fakeDeclaration: CommandDeclaration = {
 };
 
 async function runDeclared(decl: CommandDeclaration, argv: string[]) {
-  const program = new Command().exitOverride();
+  const program = new CliProgram();
   let stdout = "";
   let stderr = "";
   let exitCode = 0;
@@ -154,7 +154,7 @@ describe("CLI router, defineCommand lifecycle, human renderers, refresh hints, a
             topErr += c;
           },
         },
-        { command: "fake", json: true, capturedStderr: "" },
+        { command: "fake", json: true },
       ),
     ).toBe(5);
     expect(JSON.parse(topErr)).toMatchObject({
@@ -217,7 +217,11 @@ describe("CLI router, defineCommand lifecycle, human renderers, refresh hints, a
       );
       return out;
     };
-    registerWorkspaceCommands(new Command(), { writeOut: () => {}, writeErr: () => {} }, () => {});
+    registerWorkspaceCommands(
+      new CliProgram(),
+      { writeOut: () => {}, writeErr: () => {} },
+      () => {},
+    );
     expect(writeThrough(checkEnv({}))).toContain("Currency: no currency verdict");
     expect(
       writeThrough({ ok: true, command: "unregistered", data: {}, warnings: [], next: [] }),
